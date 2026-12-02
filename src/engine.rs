@@ -954,6 +954,14 @@ impl Engine {
             src_lo: u32, src_hi: u32, src_type: u32, v_off: u32,
             rank: u32, pad0: u32, pad1: u32, pad2: u32,
         }
+        // The repack reads every expert through W and keeps a second 4.27 GiB copy of the down weights. With the
+        // expert pool (CUDA / ROCm) the experts are not all on the GPU: keep the original down weights (exact).
+        #[cfg(not(target_os = "macos"))]
+        if self.xpool.is_some() {
+            static NOTE: std::sync::Once = std::sync::Once::new();
+            NOTE.call_once(|| eprintln!("[inkling] the Q4_0 repack of the down experts is not used with the expert pool: the original down weights stay in use"));
+            return;
+        }
         let t0 = std::time::Instant::now();
         let blocks_per_layer = NEXP * E * (FF / 32);
         let layer_bytes = (blocks_per_layer * 18) as u64;
