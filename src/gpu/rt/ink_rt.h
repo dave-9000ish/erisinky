@@ -32,7 +32,7 @@ struct ink_bind_t { void * buf[30]; unsigned long long seq; unsigned int * ctx; 
   #define INK_DEVFN inline
   #define __shared__ static thread_local
   struct ink_emu_dim3 { unsigned x, y, z; };
-  struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; };
+  struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; unsigned skip; };
   extern "C" {
     extern thread_local ink_emu_tctx * ink_emu_cur;
     void ink_emu_sync(void);
@@ -78,7 +78,12 @@ namespace INK_NS {
 
 // A kernel that starts while the fault word is set returns at once (see gpu/cudalike.rs: the
 // host repairs the fault and replays the launches from the first one that saw it).
+#if defined(INK_EMU)
+// (the emulator samples the flag once per block, as the threads of a block start together on a GPU)
+#define INK_ENTER(b) do { if (ink_emu_cur->skip) return; } while (0)
+#else
 #define INK_ENTER(b) do { if ((b)->ctx && *(const volatile unsigned int *) (b)->ctx) return; } while (0)
+#endif
 
 typedef unsigned char uchar;
 typedef signed char schar;

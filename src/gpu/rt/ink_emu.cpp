@@ -24,7 +24,7 @@
 
 struct ink_bind_t { void * buf[30]; unsigned long long seq; unsigned int * ctx; };
 struct ink_emu_dim3 { unsigned x, y, z; };
-struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; };
+struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; unsigned skip; };
 typedef void (*ink_kfn)(const ink_bind_t *);
 
 extern "C" {
@@ -177,9 +177,13 @@ void run_block(ink_kfn fn, const ink_bind_t * bind, unsigned bx, unsigned by, un
     worker_init();
     tw.fn = fn; tw.bind = bind;
     Fiber * fib = tw.fib;
+    // The threads of a block start together on a GPU: they all see the same fault flag when the kernel starts
+    // (INK_ENTER). Fibers start one after the other, so sample the flag once for the block.
+    const unsigned skip = bind->ctx ? *(const volatile unsigned *) bind->ctx : 0u;
     for (unsigned t = 0; t < tg; t++) {
         Fiber & f = fib[t];
         fiber_reset(f);
+        f.ctx.skip = skip;
         f.ctx.threadIdx = { t, 0, 0 };
         f.ctx.blockIdx = { bx, by, bz };
         f.ctx.blockDim = { tg, 1, 1 };
