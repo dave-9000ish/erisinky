@@ -141,6 +141,7 @@ No GPU was available in the environment where the port was written. The tests th
 | Prefill of 40 tokens + decode (`INK_PF=40`), portable GEMM kernels | parity 21/21 |
 | Prefill of 40 tokens + decode, tensor kernels (the default path) | parity 21/21 |
 | Speculative verify path against decode (`check-verify-tokens`, batches of 1, 4 and 8) | argmax 16/16; batch sizes 1 and 8 give the same values |
+| `check-spec -n 10` (DSpark drafter + verify + rejection sampling, the `--fast` machinery) | speculative output equals the exact verifier chain 10/10; 87.5% of the drafted tokens accepted; sampled text is coherent |
 | 3 GiB budget (9% of the experts resident), decode | parity, logits bit-identical to the full run |
 | Shuffles with missing lanes in all emulator runs | 0 |
 | All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
@@ -197,6 +198,10 @@ tools/gpu_test.sh                           # or: modal run tools/modal_gpu_test
   stays in host memory and every kernel access crosses the bus. That is correct but slow. The fix is
   to keep these buffers in device memory and copy explicitly at the few places where the CPU reads
   them (`Gpu::buffer_dev`, `Gpu::read`, `Gpu::write` exist for this); it is not done yet.
+- The emulator needs about 50 minutes to load the DSpark drafter (a 120-billion-operation fold of the output head that a
+  GPU does in 80 ms), so emulator tests of `--fast` are slow.
+- With the expert pool, `--fast` keeps the original down-projection weights: the Q4_0 repack of the down experts needs
+  every expert on the GPU and a second 4.3 GiB copy.
 - Performance is not tuned. The tensor operations are plain dot products per thread; NVIDIA
   tensor cores and AMD matrix instructions are not used.
 - `--kv-disk` and the sparse 256K engine keep data out of the page cache with `F_NOCACHE` on
