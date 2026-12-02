@@ -141,7 +141,7 @@ No GPU was available in the environment where the port was written. The tests th
 | Prefill of 40 tokens + decode (`INK_PF=40`), portable GEMM kernels | parity 21/21 |
 | Prefill of 40 tokens + decode, tensor kernels (the default path) | parity 21/21 |
 | Speculative verify path against decode (`check-verify-tokens`, batches of 1, 4 and 8) | argmax 16/16; batch sizes 1 and 8 give the same values |
-| `check-spec -n 10` (DSpark drafter + verify + rejection sampling, the `--fast` machinery) | speculative output equals the exact verifier chain 10/10; 87.5% of the drafted tokens accepted; sampled text is coherent |
+| `check-spec -n 10` (DSpark drafter + verify + rejection sampling, the `--fast` machinery; dense and sparse K/V engines) | passed: speculative output equals the exact verifier chain 10/10 on both; 87.5% of the drafted tokens accepted |
 | 3 GiB budget (9% of the experts resident), decode | parity, logits bit-identical to the full run |
 | Shuffles with missing lanes in all emulator runs | 0 |
 | All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
