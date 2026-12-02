@@ -120,7 +120,30 @@ kernel void k_moe_dir_gu(device const uchar * W [[buffer(0)]], device float * A 
     const int nb = a.K / 256;
     float sumf[2][NT];
     for (int r = 0; r < 2; r++) for (int t = 0; t < NT; t++) sumf[r][t] = 0.0f;
-    for (int ib = ix; ib < nb; ib += 4) {
+    if (a.wtype == 11) {
+        const int nb32 = (int) (a.K / 32);
+        for (int ib = lane; ib < nb32; ib += 32) {
+            float4 xv[NT][8];
+            for (int t = 0; t < NT; t++) {
+                device const half4 * xp = (device const half4 *) (X + (ulong) (as0 + t) * a.K + ib * 32);
+                for (int i = 0; i < 8; i++) xv[t][i] = float4(xp[i]);
+            }
+            for (int r = 0; r < 2; r++) {
+                half wh0[16], wh1[16];
+                deq16_q3k(wp[r], (uint) (ib * 32), wh0);
+                deq16_q3k(wp[r], (uint) (ib * 32 + 16), wh1);
+                const thread half4 * wh4_0 = (const thread half4 *) wh0;
+                const thread half4 * wh4_1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(wh4_0[i]); wv[4 + i] = float4(wh4_1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0.0f;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            }
+        }
+    } else for (int ib = ix; ib < nb; ib += 4) {
         float yl[NT][16], yh[NT][16];
         float4 sumy[NT];
         const uint xoff = ib * 256 + 64 * iq + 8 * ir;
@@ -200,7 +223,35 @@ kernel void k_moe_dir_dn(device const uchar * W [[buffer(0)]], device float * A 
         }
         for (int r = 0; r < 2; r++) {
             device const uchar * rowp = W + ebase + (ulong) (row0 + r) * a.row_bytes;
-            if (a.wtype == 8) {
+            if (a.wtype == 12 || a.wtype == 11) {
+                half wh0[16], wh1[16];
+                if (a.wtype == 11) { deq16_q3k(rowp, (uint) (ib * 32), wh0); deq16_q3k(rowp, (uint) (ib * 32 + 16), wh1); }
+                else { deq16_q4k(rowp, (uint) (ib * 32), wh0); deq16_q4k(rowp, (uint) (ib * 32 + 16), wh1); }
+                const thread half4 * wh4_0 = (const thread half4 *) wh0;
+                const thread half4 * wh4_1 = (const thread half4 *) wh1;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) { wv[i] = float4(wh4_0[i]); wv[4 + i] = float4(wh4_1[i]); }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 2) {
+                device const block_q4_0 * bq = (device const block_q4_0 *) rowp + ib;
+                const float d = float(bq->d);
+                device const packed_uchar4 * qs4 = (device const packed_uchar4 *) bq->qs;
+                float4 wv[8];
+                for (int i = 0; i < 4; i++) {
+                    const uchar4 q = uchar4(qs4[i]);
+                    wv[i] = (float4(int4(q & 0xF)) - 8.0f) * d;
+                    wv[4 + i] = (float4(int4(q >> 4)) - 8.0f) * d;
+                }
+                for (int t = 0; t < NT; t++) {
+                    float s = 0;
+                    for (int i = 0; i < 8; i++) s += dot(xv[t][i], wv[i]);
+                    sumf[r][t] += s;
+                }
+            } else if (a.wtype == 8) {
                 device const block_q8_0 * bq = (device const block_q8_0 *) rowp + ib;
                 const float d = float(bq->d);
                 device const packed_char4 * q = (device const packed_char4 *) bq->qs;

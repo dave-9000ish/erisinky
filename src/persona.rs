@@ -271,8 +271,8 @@ struct TInfo {
 
 impl PersonaAdapter {
     pub fn empty(eng: &Engine, name: &str) -> Self {
-        let mut layers = Vec::with_capacity(N_PHYS);
-        for _ in 0..N_PHYS {
+        let mut layers = Vec::with_capacity(crate::engine::n_phys());
+        for _ in 0..crate::engine::n_phys() {
             layers.push(LayerOptionB {
                 wq: LinPair::none(),
                 wk: LinPair::none(),
@@ -379,7 +379,7 @@ impl PersonaAdapter {
             ) else {
                 return MoePair::none();
             };
-            assert_eq!(a13.shape[0], NEXP);
+            assert_eq!(a13.shape[0], crate::engine::nexp());
             let rank = a13.shape[1] as u32;
             assert!(rank <= 8, "layer {layer_idx} MoE LoRA rank {rank} > 8");
             MoePair {
@@ -389,15 +389,15 @@ impl PersonaAdapter {
                 b2_off: b2.offset as u32,
                 rank,
                 a13_exp_bytes: (rank as usize * E * 2) as u32,
-                b13_exp_bytes: (2 * FF * rank as usize * 2) as u32,
-                a2_exp_bytes: (rank as usize * FF * 2) as u32,
+                b13_exp_bytes: (2 * crate::engine::ff() * rank as usize * 2) as u32,
+                a2_exp_bytes: (rank as usize * crate::engine::ff() * 2) as u32,
                 b2_exp_bytes: (E * rank as usize * 2) as u32,
             }
         };
 
-        let mut layers = Vec::with_capacity(N_PHYS);
+        let mut layers = Vec::with_capacity(crate::engine::n_phys());
         let mut structs = Vec::new();
-        for i in 0..N_PHYS {
+        for i in 0..crate::engine::n_phys() {
             let p = format!("layers.{i}");
             let mut ll = LayerOptionB {
                 wq: get_lin(&format!("{p}.wq")),
@@ -411,7 +411,7 @@ impl PersonaAdapter {
                 ctrl: [CtrlPair::default(); 4],
                 moe: get_moe(i),
             };
-            if (LOOP_START..LOOP_END).contains(&i) {
+            if (crate::engine::loop_start()..crate::engine::loop_end()).contains(&i) {
                 let cnames = ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"];
                 for (c, cname) in cnames.iter().enumerate() {
                     ll.ctrl[c] = CtrlPair {
@@ -452,7 +452,7 @@ impl PersonaAdapter {
             get_f32("middle_cycle_cross_pass_queries"),
             get_f32("middle_cycle_cross_pass_kv_queries"),
         ) {
-            for i in 0..(LOOP_END - LOOP_START) {
+            for i in 0..(crate::engine::loop_end() - crate::engine::loop_start()) {
                 let mut combined = Vec::with_capacity(4 * E);
                 combined.extend_from_slice(&qv[(2 * i) * E..(2 * i + 1) * E]);
                 combined.extend_from_slice(&kv[(2 * i) * E..(2 * i + 1) * E]);
@@ -664,12 +664,12 @@ impl PersonaHook {
             e.dispatch(((in_dim as usize).div_ceil(256), out_dim as usize, 1), 256);
         };
 
-        for i in 0..N_PHYS {
+        for i in 0..crate::engine::n_phys() {
             let l0 = &self.ad0.layers[i];
             let l1 = &self.ad1.layers[i];
             dispatch_merge(eng.layers[i].router, l0.router, l1.router, ms0, ms1);
-            if (LOOP_START..LOOP_END).contains(&i) {
-                let lw = &eng.loops[i - LOOP_START];
+            if (crate::engine::loop_start()..crate::engine::loop_end()).contains(&i) {
+                let lw = &eng.loops[i - crate::engine::loop_start()];
                 for c in 0..4 {
                     let (cs0, cs1) = if c == 3 { (ms0, ms1) } else { (as0, as1) };
                     dispatch_merge(lw.down[c], l0.ctrl[c].down, l1.ctrl[c].down, cs0, cs1);
@@ -764,8 +764,8 @@ impl PersonaHook {
             r1: m1.rank,
             sel_off,
             x_off,
-            x_stride: if is_w2 { FF as u32 } else { 0 },
-            in_dim: if is_w2 { FF as u32 } else { E as u32 },
+            x_stride: if is_w2 { crate::engine::ff() as u32 } else { 0 },
+            in_dim: if is_w2 { crate::engine::ff() as u32 } else { E as u32 },
             tmp_off,
             mul_weight: is_w2 as u32,
             scale0: if m0.present() { s0 } else { 0.0 },
@@ -872,7 +872,7 @@ impl PersonaHook {
             inv_off,
             tmp_off,
             t: t as u32,
-            in_dim: FF as u32,
+            in_dim: crate::engine::ff() as u32,
             scale0: eff0,
             scale1: eff1,
             pad0: 0,

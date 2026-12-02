@@ -211,15 +211,15 @@ fn kl_div(gt: &[f32], cand: &[f32]) -> f64 {
 }
 
 fn slot_label(slot: usize, is_swa: bool) -> String {
-    let phys = if slot < N_PHYS {
+    let phys = if slot < crate::engine::n_phys() {
         slot
     } else {
-        LOOP_START + (slot - N_PHYS) % (LOOP_END - LOOP_START)
+        crate::engine::loop_start() + (slot - crate::engine::n_phys()) % (crate::engine::loop_end() - crate::engine::loop_start())
     };
-    let pass = if slot < N_PHYS {
+    let pass = if slot < crate::engine::n_phys() {
         0
     } else {
-        1 + (slot - N_PHYS) / (LOOP_END - LOOP_START)
+        1 + (slot - crate::engine::n_phys()) / (crate::engine::loop_end() - crate::engine::loop_start())
     };
     format!("s{:02}:blk.{:02}/p{}[{}]", slot, phys, pass, if is_swa { "SWA " } else { "FULL" })
 }
@@ -552,7 +552,7 @@ pub fn extrapolate_256k_report(
     let bytes_per_tok_slot: u64 = 2 * (NKV as u64) * (HD as u64) * 2; // 4096 B per (slot, token)
     let full_bytes_one: u64 = (N_FULL_SLOTS as u64) * (ctx_len as u64) * bytes_per_tok_slot;
     let swa_bytes_one: u64 = (N_SWA_SLOTS as u64) * (ctx_len.min(EXT) as u64) * bytes_per_tok_slot;
-    let cs_bytes_one: u64 = (N_SLOT * NCH * 3 * 4) as u64;
+    let cs_bytes_one: u64 = (crate::engine::n_slot() * NCH * 3 * 4) as u64;
     let master_bytes = full_bytes_one + swa_bytes_one + cs_bytes_one;
     let dense_bytes = master_bytes * (n_agents as u64);
 
@@ -652,7 +652,7 @@ impl KvCommAnchorPool {
         prefix_len: usize,
         lut: &[f32],
     ) -> Vec<f32> {
-        let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+        let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
         let cap = eng.full_cap.get();
         let kv = eng.kv_full.borrow();
         let base = kv.contents().as_ptr() as *const u16;
@@ -1197,7 +1197,7 @@ fn prefill_range(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
 
 /// Extract Full-attention KV for logical positions `[pos0 .. pos0 + len)` into `[n_full][2][NKV][len][HD]`.
 fn extract_full_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
     let nf = full_slots.len();
     let cap = eng.full_cap.get();
     let kv = eng.kv_full.borrow();
@@ -1221,7 +1221,7 @@ fn extract_full_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
 /// Extract SWA KV for logical positions `[pos0 .. pos0 + len)` (requires `len <= EXT`) into `[n_swa][2][NKV][len][HD]`.
 fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
     assert!(len <= EXT);
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
     let ns = swa_slots.len();
     let cap = eng.swa_cap.get();
     let kv = eng.kv_swa.borrow();
@@ -1247,7 +1247,7 @@ fn extract_swa_kv_range(eng: &Engine, pos0: usize, len: usize) -> Vec<u16> {
 
 /// Write Full-attention KV slice `[n_full][2][NKV][len][HD]` into `eng.kv_full` at `[pos0 .. pos0 + len)`.
 fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
     let cap = eng.full_cap.get();
     let kv = eng.kv_full.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
@@ -1268,7 +1268,7 @@ fn write_full_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
 /// Write SWA KV slice `[n_swa][2][NKV][len][HD]` into `eng.kv_swa` at ring positions `(pos0 + i) % swa_cap`.
 /// CRITICAL: Properly realigns ring indices when Agent `i` has prefix length `L_i != L_0`!
 fn write_swa_kv_range(eng: &Engine, pos0: usize, len: usize, data: &[u16]) {
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
     let cap = eng.swa_cap.get();
     let kv = eng.kv_swa.borrow();
     let dst = kv.contents().as_ptr() as *mut u16;
@@ -1302,7 +1302,7 @@ fn overlay_sparse_diffs_into_engine(
     if positions.is_empty() {
         return;
     }
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
     let fcap = eng.full_cap.get();
     let fkv = eng.kv_full.borrow();
     let fdst = fkv.contents().as_ptr() as *mut u16;
@@ -1328,7 +1328,7 @@ fn overlay_sparse_diffs_into_engine(
     drop(fkv);
 
     let tail_start = s_len.saturating_sub(swa_tail_len);
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
     let scap = eng.swa_cap.get();
     let skv = eng.kv_swa.borrow();
     let sdst = skv.contents().as_ptr() as *mut u16;
@@ -1375,7 +1375,7 @@ fn apply_kvcomm_offsets_on_gpu(
     });
 
     // Pack all Full-slot offsets `[nf][N_DIST_BUCKETS][2][NKV][HD]` into one compact fp16 GPU buffer
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
     let nf = full_slots.len();
     let stride_slot = N_DIST_BUCKETS * 2 * NKV * HD;
     let mut full_ofs_h = vec![0u16; nf * stride_slot];
@@ -1397,7 +1397,7 @@ fn apply_kvcomm_offsets_on_gpu(
     });
 
     // Pack and apply SWA tail offsets `[ns][1][2][NKV][HD]` together with Full slots in ONE GPU command buffer
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
     let ns = swa_slots.len();
     let s_stride = 2 * NKV * HD;
     let mut swa_ofs_h = vec![0u16; ns * s_stride];
@@ -2551,8 +2551,8 @@ pub fn run_kv_share_probe(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     eng.reserve(max_total, false);
     eng.ensure_batch(chunk_sz);
 
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
-    let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| !eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
+    let full_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| !eng.slot_kind[s].0).collect();
     let (ns, nf) = (swa_slots.len(), full_slots.len());
     let check_full_idx = full_slots
         .iter()
@@ -3049,7 +3049,7 @@ pub fn run_kv_share_probe(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     // Print all 8 Full slots explicitly + aggregate 40 SWA slots (plus sample early/mid/late SWA slots)
     let mut swa_agg = SlotDevAccum::default();
     let mut full_agg = SlotDevAccum::default();
-    for slot in 0..N_SLOT {
+    for slot in 0..crate::engine::n_slot() {
         let is_swa = eng.slot_kind[slot].0;
         let acc = &slot_acc[slot];
         let tgt = if is_swa { &mut swa_agg } else { &mut full_agg };

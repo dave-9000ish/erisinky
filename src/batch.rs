@@ -185,19 +185,19 @@ impl DecodeArena {
         let ffn_gain_o = take(&mut of, cap * E);
         let ffn_gh = take(&mut of, cap * 32);
         d.fh = take(&mut of, cap * E / 2);
-        d.rlog = take(&mut of, cap * NEXP);
+        d.rlog = take(&mut of, cap * crate::engine::nexp());
         d.sel = take(&mut of, cap * 16);
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
         d.tl = [
-            take(&mut of, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
+            take(&mut of, (cap * TOPK / 128 + crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
         ];
         d.ind = take(&mut of, 64);
-        d.acth = take(&mut of, cap * TOPK * FF / 2);
+        d.acth = take(&mut of, cap * TOPK * crate::engine::ff() / 2);
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead once moe_gu finishes, before moe_down writes yd!
         d.ffn_y = if need_packed { take(&mut of, cap * E) } else { 0 };
@@ -234,7 +234,7 @@ pub struct PagedKvPool {
 
 impl PagedKvPool {
     pub fn slot_page_bytes(kvb: usize) -> usize { 2 * NKV * KV_BLK * HD * kvb }
-    pub fn swa_page_bytes(kvb: usize) -> usize { N_SWA * Self::slot_page_bytes(kvb) }
+    pub fn swa_page_bytes(kvb: usize) -> usize { crate::engine::n_swa() * Self::slot_page_bytes(kvb) }
     pub fn full_page_bytes(kvb: usize) -> usize { N_FULL * Self::slot_page_bytes(kvb) }
 
     pub fn try_new(gpu: &Gpu, kvb: usize, init_swa: usize, init_full: usize, max_kv_bytes: usize) -> Result<PagedKvPool, String> {
@@ -274,7 +274,7 @@ impl PagedKvPool {
         let max_buf = gpu.dev.maxBufferLength() as usize;
         let spb = Self::slot_page_bytes(self.kvb);
         if self.swa_free.len() < need_swa {
-            let pb = N_SWA * spb;
+            let pb = crate::engine::n_swa() * spb;
             let min_add = need_swa - self.swa_free.len();
             let max_add_mem = max_kv_bytes.saturating_sub(self.bytes()) / pb;
             assert!(min_add <= max_add_mem,
@@ -284,7 +284,7 @@ impl PagedKvPool {
             let new_cap = self.swa_cap + add;
             assert!(new_cap * pb <= max_buf, "SWA KV pool growth ({:.2} GiB) exceeds maxBufferLength", new_cap as f64 * pb as f64 / (1u64 << 30) as f64);
             let nb = gpu.buffer(new_cap * pb);
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         (self.swa.contents().as_ptr() as *const u8).add(s * self.swa_cap * spb),
@@ -452,7 +452,7 @@ impl<'a> BatchEngine<'a> {
         let da = DecodeArena::new(max_batch, eng.n_vocab, need_slice, false);
         let ml = MetaLayout::new(max_batch, max_full_blks);
 
-        let cs_bytes = max_batch * CS_SEQ_ELEMS * 4;
+        let cs_bytes = max_batch * crate::engine::cs_seq_elems() * 4;
         let act_bytes = da.end as usize * 4;
         let meta_bytes = 2 * ml.total_u32 * 4 + 2 * max_batch.max(16) * 4 + max_batch.max(16) * 8;
         let init_swa = init_swa_pages.max(1);
@@ -545,9 +545,9 @@ impl<'a> BatchEngine<'a> {
         let pre_swa_p0 = p_len - pre_swa_n;
         let pre_swa_cap = (pre_swa_n + 64).div_ceil(64) * 64;
         let pre_full_cap = (p_len + 64).div_ceil(64) * 64;
-        let pre_swa_bytes = N_SWA * 2 * NKV * pre_swa_cap * HD * self.eng.kvb;
+        let pre_swa_bytes = crate::engine::n_swa() * 2 * NKV * pre_swa_cap * HD * self.eng.kvb;
         let pre_full_bytes = N_FULL * 2 * NKV * pre_full_cap * HD * self.eng.kvb;
-        let pre_cs_bytes = CS_SEQ_ELEMS * 4;
+        let pre_cs_bytes = crate::engine::cs_seq_elems() * 4;
         let non_pre = self.pool.bytes() + self.cs_bytes() + self.act_bytes() + self.meta_bytes();
         assert!(non_pre + pre_swa_bytes + pre_full_bytes + pre_cs_bytes <= self.max_mem_bytes,
                 "shared prefix ({:.2} GiB) + batch state ({:.2} GiB) exceeds memory cap ({:.2} GiB)",
@@ -590,7 +590,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(&self.eng.kv_swa.borrow(), 0, 3);
         e.buf(&pre_swa, 0, 8);
         e.bytes(&a_swa, 5);
-        e.dispatch((pre_swa_cap, NKV, N_SWA), 32);
+        e.dispatch((pre_swa_cap, NKV, crate::engine::n_swa()), 32);
         e.barrier();
         let a_full = CopyPreKvArgs { pre_n: p_len as u32, pre_p0: 0, pre_cap: pre_full_cap as u32, src_cap: self.eng.full_cap.get() as u32, is_swa: 0, pad0: 0, pad1: 0, pad2: 0 };
         e.buf(&self.eng.kv_full.borrow(), 0, 3);
@@ -626,7 +626,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(meta, 0, 7);
         let a = CopyCsArgs { dst_off: 0, n: cs_slots.len() as u32, max_batch: self.max_batch as u32, prefix_len: pre.prefix_len as u32 };
         e.bytes(&a, 5);
-        e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
+        e.dispatch((NCH.div_ceil(256), cs_slots.len(), crate::engine::n_slot()), 256);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -645,7 +645,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(meta, 0, 7);
         let a = CopyCsArgs { dst_off: 0, n: cs_slots.len() as u32, max_batch: self.max_batch as u32, prefix_len: 0 };
         e.bytes(&a, 5);
-        e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
+        e.dispatch((NCH.div_ceil(256), cs_slots.len(), crate::engine::n_slot()), 256);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -724,12 +724,12 @@ impl<'a> BatchEngine<'a> {
     fn moe_4class(&self, e: &Enc, l: &Layer, t: usize) {
         let d = self.da;
         // router -> rlog
-        self.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
+        self.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, crate::engine::nexp() as u32, E as u32, d.fh, d.rlog)], t);
         let ta = TopkBArgs { logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32, wscale: self.eng.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 4) as u32, (crate::engine::ff() / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: d.tl,
         };
@@ -743,8 +743,8 @@ impl<'a> BatchEngine<'a> {
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                    wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    out_off: d.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: d.aw, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
                 };
                 e.pso(&self.eng.gpu.pso(name));
                 e.bytes(&g, 5);
@@ -756,7 +756,7 @@ impl<'a> BatchEngine<'a> {
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
                     w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    wtype: l.dn.ty, nrows: E as u32, k: crate::engine::ff() as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&self.eng.gpu.pso(name));
@@ -808,20 +808,20 @@ impl<'a> BatchEngine<'a> {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = self.decode_layer(&e, b_len, max_pos, min_suf, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         // 3. Final output depth mix -> half d.fh[0..b_len]
         let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
@@ -888,7 +888,7 @@ impl<'a> BatchEngine<'a> {
         let eng = self.eng;
         let l = &eng.layers[ip];
         let d = self.da;
-        let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &eng.loops[ip - crate::engine::loop_start()]);
         let es = E as u32;
 
         // ---- 1. Attention inputs (depth mix + optional loop controller -> half xh[0..3])
@@ -993,7 +993,7 @@ impl<'a> BatchEngine<'a> {
         }
 
         // ---- 4. Fused wo GEMM + vectorized SoA ring post-conv + optional residual -> vec(mid)
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
         let mut live: Vec<usize> = blocks.clone();
         live.push(cur);
         live.extend_from_slice(pinned);
@@ -1167,7 +1167,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(&self.eng.kv_swa.borrow(), 0, 3);
         e.buf(&self.pool.swa, 0, 8);
         e.bytes(&a_swa, 5);
-        e.dispatch((swa_n, NKV, N_SWA), 32);
+        e.dispatch((swa_n, NKV, crate::engine::n_swa()), 32);
         e.barrier();
         // Copy all Full positions [0 .. p_len) into slot-major paged Full pool
         let a_full = CopyToPagedArgs {
@@ -1185,7 +1185,7 @@ impl<'a> BatchEngine<'a> {
         e.buf(&self.eng.cs, 0, 4);
         e.buf(&self.cs_pool, 0, 8);
         e.bytes(&a_cs, 5);
-        e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
+        e.dispatch((NCH.div_ceil(256), 1, crate::engine::n_slot()), 256);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -1316,20 +1316,20 @@ impl<'a> BatchEngine<'a> {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = self.packed_layer(&e, t_tot, &pm, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = self.packed_layer(&e, t_tot, &pm, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         // Compute first predicted token for every prompt that finished in this chunk
         let n_fin = finished_slots.len();
@@ -1411,7 +1411,7 @@ impl<'a> BatchEngine<'a> {
         let eng = self.eng;
         let l = &eng.layers[ip];
         let d = self.da;
-        let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &eng.loops[ip - crate::engine::loop_start()]);
         let es = E as u32;
 
         // 1. Attention inputs
@@ -1489,7 +1489,7 @@ impl<'a> BatchEngine<'a> {
 
         // 4. wo + packed postconv + ring state update
         self.gemm_h(e, C_WO, &[Engine::hseg(&l.wo, d.agh, d.wo_y)], t);
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let cv = PackedConvArgs {
@@ -1882,20 +1882,20 @@ impl<'a> BatchEngine<'a> {
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = self.decode_layer(&e, b_len, max_pos, min_suf, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = self.decode_layer(&e, b_len, max_pos, min_suf, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let mut st: Vec<u32> = blocks.iter().map(|&v| d.vec(v)).collect();
         st.push(d.vec(cur));
         let mut jo = eng.mix_job_off(&st, eng.output_res_query as i32, 1, &[d.fin], &[eng.output_norm as i32], E as u32);

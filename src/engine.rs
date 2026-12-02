@@ -6,23 +6,52 @@ use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub const E: usize = 2304;
 pub const NH: usize = 24;
 pub const NKV: usize = 8;
 pub const HD: usize = 128;
 pub const NREL: usize = 16;
 pub const EXT: usize = 1024;
-pub const NEXP: usize = 128;
+pub const MAX_NEXP: usize = 128;
 pub const TOPK: usize = 8;
-pub const FF: usize = 1152;
 pub const NCH: usize = 2 * NKV * HD + 2 * E; // conv-state channels per slot
+pub const MAX_N_PHYS: usize = 24;
+pub const KPS_CHUNK: usize = 32;
+
+// Runtime model geometry populated from GGUF metadata in Engine::load_with (defaults match stock Inkling-2-Mini).
+static D_NEXP: AtomicUsize = AtomicUsize::new(128);
+static D_FF: AtomicUsize = AtomicUsize::new(1152);
+static D_N_PHYS: AtomicUsize = AtomicUsize::new(24);
+static D_LOOP_START: AtomicUsize = AtomicUsize::new(6);
+static D_LOOP_END: AtomicUsize = AtomicUsize::new(18);
+static D_N_PASS: AtomicUsize = AtomicUsize::new(3);
+static D_BLOCK: AtomicUsize = AtomicUsize::new(6);
+static D_N_SWA: AtomicUsize = AtomicUsize::new(40);
+static D_N_FULL: AtomicUsize = AtomicUsize::new(8);
+
+#[inline] pub fn nexp() -> usize { D_NEXP.load(Ordering::Relaxed) }
+#[inline] pub fn ff() -> usize { D_FF.load(Ordering::Relaxed) }
+#[inline] pub fn n_phys() -> usize { D_N_PHYS.load(Ordering::Relaxed) }
+#[inline] pub fn loop_start() -> usize { D_LOOP_START.load(Ordering::Relaxed) }
+#[inline] pub fn loop_end() -> usize { D_LOOP_END.load(Ordering::Relaxed) }
+#[inline] pub fn n_pass() -> usize { D_N_PASS.load(Ordering::Relaxed) }
+#[inline] pub fn block_size() -> usize { D_BLOCK.load(Ordering::Relaxed) }
+#[inline] pub fn n_slot() -> usize { n_phys() + (n_pass() - 1) * (loop_end() - loop_start()) }
+#[inline] pub fn n_swa() -> usize { D_N_SWA.load(Ordering::Relaxed) }
+#[inline] pub fn n_full() -> usize { D_N_FULL.load(Ordering::Relaxed) }
+#[inline] pub fn cs_seq_elems() -> usize { n_slot() * NCH * 3 }
+
+// Compatibility aliases for external crates (inkling-ikv) referencing defaults
+pub const NEXP: usize = 128;
+pub const FF: usize = 1152;
 pub const N_PHYS: usize = 24;
 pub const LOOP_START: usize = 6;
 pub const LOOP_END: usize = 18;
 pub const N_PASS: usize = 3;
-pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
+pub const N_SLOT: usize = 48;
 pub const BLOCK: usize = 6;
-pub const KPS_CHUNK: usize = 32;
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
 /// process-wide default for `Engine::load`: keep only part of the (exact, fp16) K/V cache in memory while generating and
@@ -246,17 +275,17 @@ impl BArena {
         for i in 0..3 { b.xh[i] = take(t * E / 2); }
         b.agh = take(t * NH * HD / 2);
         b.xgh = take(t * TOPK * E / 2);
-        b.acth = take(t * TOPK * FF / 2);
+        b.acth = take(t * TOPK * crate::engine::ff() / 2);
         for i in 0..4 { b.cath[i] = take(t * 2 * E / 2); b.gh[i] = take(t * 64 / 2); }
         for i in 0..4 { b.ctrlg[i] = take(t * 64); }
         b.wo_y = take(t * E); b.ffn_y = take(t * E);
-        b.rlog = take(t * NEXP); b.sel = take(t * 16);
-        b.tl = [take((t * TOPK / 128 + NEXP + 1) * 4), take((NEXP + 1) * 4)];
+        b.rlog = take(t * crate::engine::nexp()); b.sel = take(t * 16);
+        b.tl = [take((t * TOPK / 128 + crate::engine::nexp() + 1) * 4), take((crate::engine::nexp() + 1) * 4)];
         b.ind = take(64); b.aw = take(t * TOPK); b.fh = take(t * E / 2);
         // sliding-window K/V scratch of the batch: [guard | window history | batch keys | guard] per group, half
         b.sk = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4); b.sv = take(NKV * (EXT + t + 2 * KGUARD) * HD * kvb / 4);
-        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + NEXP + 1) * 4)); b.ntiles = take(64);
-        b.act = take(fb(t * TOPK * FF)); b.yd = take(hf(t * TOPK * E));
+        b.perm = take(t * TOPK); b.inv = take(t * TOPK); b.tiles = take(fb((t * TOPK / 32 + crate::engine::nexp() + 1) * 4)); b.ntiles = take(64);
+        b.act = take(fb(t * TOPK * crate::engine::ff())); b.yd = take(hf(t * TOPK * E));
         b.plora_tmp = take(t * 256);
         b.end = o;
         b
@@ -365,7 +394,7 @@ impl Arena {
         let ssp = [take(128), take(128), take(128), take(128)];
         let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
         let fin = take(E); let finc = take(E); let fout = take(E);
-        let rlog = take(NEXP); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * FF);
+        let rlog = take(crate::engine::nexp()); let sel = take(2 * TOPK); let sel_log = take(64 * 16); let act = take(TOPK * crate::engine::ff());
         let part = take(NH * max_split * (HD + 2));
         let logits = take(vocab_pad);
         let amax = take(2 * 256);
@@ -420,7 +449,9 @@ pub struct Engine {
 }
 
 pub(crate) fn slot_of(pass: usize, ip: usize) -> usize {
-    if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
+    let ls = loop_start();
+    let le = loop_end();
+    if pass == 0 || !(ls..le).contains(&ip) { ip } else { n_phys() + (pass - 1) * (le - ls) + (ip - ls) }
 }
 
 impl Engine {
@@ -433,20 +464,34 @@ impl Engine {
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
         assert_eq!(g.u(&a("embedding_length")) as usize, E);
-        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
-        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
+        let dyn_n_phys = g.u(&a("block_count")) as usize;
+        let dyn_nexp = g.u(&a("expert_count")) as usize;
         assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
-        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
-        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
-        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
-        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
+        let dyn_ff = g.kv.get(&a("expert_feed_forward_length"))
+            .or_else(|| g.kv.get(&a("feed_forward_length")))
+            .map(|v| match v { Value::U(u) => *u as usize, Value::I(i) => *i as usize, _ => 1152 })
+            .unwrap_or(1152);
+        let dyn_loop_start = g.u(&a("loop.start")) as usize;
+        let dyn_loop_end = g.u(&a("loop.end")) as usize;
+        let dyn_n_pass = g.u(&a("loop.count")) as usize;
+        let dyn_block = g.u(&a("attn_res.block_size")) as usize;
+        assert!(dyn_nexp <= MAX_NEXP && dyn_nexp >= TOPK, "unsupported expert_count {dyn_nexp}");
+        assert!(dyn_n_phys <= MAX_N_PHYS, "unsupported block_count {dyn_n_phys}");
+        assert!(dyn_ff % 32 == 0 && dyn_ff > 0, "unsupported expert_feed_forward_length {dyn_ff}");
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
         let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+        D_NEXP.store(dyn_nexp, Ordering::Relaxed);
+        D_FF.store(dyn_ff, Ordering::Relaxed);
+        D_N_PHYS.store(dyn_n_phys, Ordering::Relaxed);
+        D_LOOP_START.store(dyn_loop_start, Ordering::Relaxed);
+        D_LOOP_END.store(dyn_loop_end, Ordering::Relaxed);
+        D_N_PASS.store(dyn_n_pass, Ordering::Relaxed);
+        D_BLOCK.store(dyn_block, Ordering::Relaxed);
 
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::new();
-        for i in 0..N_PHYS {
+        for i in 0..dyn_n_phys {
             let n = |s: &str| format!("blk.{i}.{s}");
             let swa = swa_pat[i];
             let opt_f32 = |pb: &mut Pb, s: &str| -> i32 { if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 } };
@@ -483,14 +528,20 @@ impl Engine {
                 dn: qw(&g, &n("ffn_down_exps.weight")),
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K);
-            assert!(layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0, "down type {}", type_name(layer.dn.ty));
+            assert!(
+                layer.gu.ty == T_Q4_K || layer.gu.ty == T_Q3_K,
+                "gu type {}", type_name(layer.gu.ty)
+            );
+            assert!(
+                layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0 || layer.dn.ty == T_Q4_K || layer.dn.ty == T_Q4_0 || layer.dn.ty == T_Q3_K,
+                "down type {}", type_name(layer.dn.ty)
+            );
             for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wo, &layer.wrel, &layer.wsink] { assert_eq!(w.ty, T_Q4_K); }
             assert!(layer.wv.ty == T_Q4_K || layer.wv.ty == T_Q6_K);
             layers.push(layer);
         }
         let mut loops = Vec::new();
-        for i in LOOP_START..LOOP_END {
+        for i in dyn_loop_start..dyn_loop_end {
             let n = |s: &str| format!("blk.{i}.{s}");
             let names = ["q", "k", "v", "ffn"];
             let mut lw = LoopW { msg_query: pb.f32(&g, &n("loop_msg_query.weight")), down: [0; 4], gain: [0; 4], forget: [0; 4] };
@@ -507,11 +558,17 @@ impl Engine {
         let tok_embd = qw(&g, "token_embd.weight");
         let output = qw(&g, "output.weight");
         assert_eq!(tok_embd.ty, T_Q4_K);
-        assert_eq!(output.ty, T_Q6_K);
+        assert!(output.ty == T_Q6_K || output.ty == T_Q4_K, "output type {}", type_name(output.ty));
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let metal_defs = format!(
+            "#define NEXP {}\n#define FF {}\n{}",
+            dyn_nexp,
+            dyn_ff,
+            if kv8 { "#define KV8 1\n" } else { "" }
+        );
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", metal_defs, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -528,20 +585,24 @@ impl Engine {
         // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
         // buffers that both grow with the context (Metal commits a buffer when it is created, so capacity is real memory)
         let mut slot_kind = Vec::new();
-        let (mut n_swa, mut n_full) = (0usize, 0usize);
-        for s in 0..N_SLOT {
-            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
-            if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
+        let (mut n_swa_cnt, mut n_full_cnt) = (0usize, 0usize);
+        let dyn_n_slot = n_slot();
+        for s in 0..dyn_n_slot {
+            let phys = if s < dyn_n_phys { s } else { dyn_loop_start + (s - dyn_n_phys) % (dyn_loop_end - dyn_loop_start) };
+            if layers[phys].swa { slot_kind.push((true, n_swa_cnt)); n_swa_cnt += 1; } else { slot_kind.push((false, n_full_cnt)); n_full_cnt += 1; }
         }
+        D_N_SWA.store(n_swa_cnt, Ordering::Relaxed);
+        D_N_FULL.store(n_full_cnt, Ordering::Relaxed);
         // Legacy single-stream dense KV uses 32-bit offsets (enforced in reserve()); 64-bit Kv256kPool supports 256K-1M+!
         let cap0 = KV_CAP0.min(max_ctx);
-        let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
-        let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
-        let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
+        let kv_swa = gpu.buffer(n_swa_cnt * 2 * NKV * cap0 * HD * kvb);
+        let kv_full = gpu.buffer(n_full_cnt * 2 * NKV * cap0 * HD * kvb);
+        let cs = gpu.buffer(dyn_n_slot * NCH * 3 * 4);
         let toks = gpu.buffer((max_ctx + 8) * 4);
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
-            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
+        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params | {}L {}E FF={} loop={}..{}x{}) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64,
+            dyn_n_phys, dyn_nexp, dyn_ff, dyn_loop_start, dyn_loop_end, dyn_n_pass, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
@@ -626,7 +687,7 @@ impl Engine {
             capc.set(cap);
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
+        let n_full = crate::engine::n_slot() - n_swa;
         assert!(n_full * 2 * NKV * n * HD < u32::MAX as usize, "single-stream dense KV cache ({n} tok) exceeds 32-bit offsets; use 64-bit Kv256kPool for 256K+");
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, n_full);
@@ -663,7 +724,7 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cap0 = KV_CAP0.min(self.max_ctx);
         *self.kv_swa.borrow_mut() = self.gpu.buffer(n_swa * 2 * NKV * cap0 * HD * self.kvb);
-        *self.kv_full.borrow_mut() = self.gpu.buffer((N_SLOT - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
+        *self.kv_full.borrow_mut() = self.gpu.buffer((crate::engine::n_slot() - n_swa) * 2 * NKV * cap0 * HD * self.kvb);
         self.swa_cap.set(cap0);
         self.full_cap.set(cap0);
     }
@@ -685,12 +746,12 @@ impl Engine {
     pub fn tier_on(&self) -> bool { self.tier.as_ref().is_some_and(|t| t.on.get()) }
     fn kind_bufs(&self, kind: usize) -> (&RefCell<Buf>, &Cell<usize>, usize) {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, N_SLOT - n_swa) }
+        if kind == 0 { (&self.kv_swa, &self.swa_cap, n_swa) } else { (&self.kv_full, &self.full_cap, crate::engine::n_slot() - n_swa) }
     }
     /// what the cache would hold in memory for `n` positions without the tier, bytes
     pub fn kv_exact_bytes(&self, n: usize) -> usize {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        (n_swa * n.min(EXT) + (N_SLOT - n_swa) * n) * REC
+        (n_swa * n.min(EXT) + (crate::engine::n_slot() - n_swa) * n) * REC
     }
     /// bytes of the cache that are on disk only (read back for every token)
     pub fn kv_disk_bytes(&self, n: usize) -> usize {
@@ -698,7 +759,7 @@ impl Engine {
         if !t.on.get() { return 0; }
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let cold = |kind: usize, w0: usize| t.lo[kind].get().saturating_sub(w0);
-        (n_swa * cold(0, n.saturating_sub(EXT)) + (N_SLOT - n_swa) * cold(1, 0)) * REC
+        (n_swa * cold(0, n.saturating_sub(EXT)) + (crate::engine::n_slot() - n_swa) * cold(1, 0)) * REC
     }
     /// (bytes read from the K/V file, time spent reading) since the engine was loaded
     pub fn tier_io(&self) -> (u64, std::time::Duration) { self.tier.as_ref().map_or((0, Default::default()), |t| (t.read_bytes.get(), t.read_time.get())) }
@@ -926,9 +987,9 @@ impl Engine {
         let half_recs = t.stg.borrow().length() / 2 / REC;
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
-        let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
-        order.extend(LOOP_END..N_PHYS);
+        let mut order: Vec<usize> = (0..crate::engine::loop_start()).collect();
+        for pass in 0..crate::engine::n_pass() { for ip in crate::engine::loop_start()..crate::engine::loop_end() { order.push(slot_of(pass, ip)); } }
+        order.extend(crate::engine::loop_end()..crate::engine::n_phys());
         for (exec, &slot) in order.iter().enumerate() {
             let (swa, i) = self.slot_kind[slot];
             let kind = if swa { 0 } else { 1 };
@@ -1112,7 +1173,7 @@ impl Engine {
     pub fn kv_screen(&self, n: usize, nq: usize, margins: &[f32]) -> Vec<(f32, f64, f64)> {
         assert!(!self.kv8, "this dev tool reads the fp16 cache");
         let b = self.ba.get();
-        let slot = N_PHYS - 1;
+        let slot = crate::engine::n_phys() - 1;
         assert!(!self.slot_kind[slot].0, "last layer is expected to be a full-attention layer");
         let (kb, _, cap) = self.kv_slot(slot);
         let h2f = |h: u16| -> f32 { let sg = if h & 0x8000 != 0 { -1.0f32 } else { 1.0 }; let e = ((h >> 10) & 31) as i32; let m = (h & 1023) as f32;
@@ -1153,7 +1214,7 @@ impl Engine {
                 let mut h = ((exp as u32) << 10 | mant) + if rem > 0x1000 || (rem == 0x1000 && mant & 1 == 1) { 1 } else { 0 };
                 if h >= 0x7c00 { h = 0x7bff; }
                 sign | h as u16 } };
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let (is_swa, _) = self.slot_kind[slot];
             let (kb, vb, cap) = self.kv_slot(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
@@ -1191,7 +1252,7 @@ impl Engine {
     pub fn kv_dump(&self, n: usize) -> (Vec<u8>, Vec<u8>) {
         assert!(!self.kv8, "this dev tool reads the fp16 cache");
         let (mut swa, mut full) = (Vec::new(), Vec::new());
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let (is_swa, _) = self.slot_kind[slot];
             let (kb, vb, cap) = self.kv_slot(slot);
             let buf = if is_swa { self.kv_swa.borrow() } else { self.kv_full.borrow() };
@@ -1292,7 +1353,7 @@ impl Engine {
             self.bind(&e);
             e.pso(&self.gpu.pso(name));
             let mut bytes = 0usize;
-            for l in 0..N_PHYS {
+            for l in 0..crate::engine::n_phys() {
                 for chunk in 0..4 {
                     let gu = &self.layers[l].gu;
                     let off = gu.off + ((rep * 4 + chunk) % 16) as u64 * 8 * gu.expert_bytes;
@@ -1319,7 +1380,7 @@ impl Engine {
         // synthetic act + selection
         let a = self.act.borrow().contents().as_ptr() as *mut f32;
         unsafe {
-            for i in 0..TOPK * FF { *a.add(ar.act as usize + i) = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5; }
+            for i in 0..TOPK * crate::engine::ff() { *a.add(ar.act as usize + i) = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5; }
             for k in 0..TOPK { *a.add(ar.sel as usize + TOPK + k) = 0.125; }
         }
         let mut best = f64::MAX;
@@ -1329,7 +1390,7 @@ impl Engine {
             self.bind(&e);
             let mut bytes = 0usize;
             let mut sels = Vec::new();
-            for l in 0..N_PHYS {
+            for l in 0..crate::engine::n_phys() {
                 if only_type != 0 && self.layers[l].dn.ty != only_type { continue; }
                 for it in 0..4 {
                     let dn = &self.layers[l].dn;
@@ -1408,7 +1469,7 @@ impl Engine {
             let e = Enc::new(&cb);
             self.bind(&e);
             let mut bytes = 0usize;
-            for l in 0..N_PHYS {
+            for l in 0..crate::engine::n_phys() {
                 for it in 0..2 {
                     let sel = ar.logits + 100000 + ((l * 2 + it) as u32) * 16;
                     unsafe { for k in 0..TOPK {
@@ -1418,7 +1479,7 @@ impl Engine {
                     let ma = MoeArgs { sel_off: sel, x_off: Arena::vec(1), act_off: ar.act, out_off: Arena::vec(2), res_off: Arena::vec(3) as i32,
                         gu_lo: ld.gu.off as u32, gu_hi: (ld.gu.off >> 32) as u32, gu_expert_bytes: ld.gu.expert_bytes as u32, gu_row_bytes: ld.gu.row_bytes,
                         dn_lo: ld.dn.off as u32, dn_hi: (ld.dn.off >> 32) as u32, dn_expert_bytes: ld.dn.expert_bytes as u32, dn_row_bytes: ld.dn.row_bytes,
-                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, ..Default::default() };
+                        dn_type: ld.dn.ty, beta: 4.0, lbeta: 25.0, cs_off: 0, convw_off: ld.ffn_post_conv, pad: [ld.gu.ty, 0, 0], ..Default::default() };
                     e.pso(&self.gpu.pso(which));
                     e.bytes(&ma, 5);
                     e.dispatch((grid.0, grid.1, 1), tgs);
@@ -1492,11 +1553,11 @@ impl Engine {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = if which == 0 { MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: E as u32, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         } } else { MoeGemmHArgs {
                             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                            wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            wtype: l.dn.ty, nrows: E as u32, k: crate::engine::ff() as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                             out_off: b.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                         } };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
@@ -1505,7 +1566,7 @@ impl Engine {
                     e.barrier();
                 }
                 e.end(); cb.commit(); cb.waitUntilCompleted();
-                let flops = self.layers.len() as f64 * (t * TOPK) as f64 * 2.0 * (E * FF) as f64 * if which == 0 { 2.0 } else { 1.0 };
+                let flops = self.layers.len() as f64 * (t * TOPK) as f64 * 2.0 * (E * crate::engine::ff()) as f64 * if which == 0 { 2.0 } else { 1.0 };
                 res[which] = res[which].max(flops / (cb.GPUEndTime() - cb.GPUStartTime()) / 1e12);
             }
         }
@@ -1634,7 +1695,7 @@ impl Engine {
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes = 6.0 * nexp as f64 * self.layers[0].gu.expert_bytes as f64;
-            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * (2 * FF) as f64 * E as f64;
+            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * (2 * crate::engine::ff()) as f64 * E as f64;
             (bytes / best / 1e9, flops / best / 1e12)
         };
         println!("\n--- MoE gate_up (Q4_K, K=2304, N=2304) ---");
@@ -1668,7 +1729,7 @@ impl Engine {
                 if rep > 0 { best = best.min(cb.GPUEndTime() - cb.GPUStartTime()); }
             }
             let bytes: f64 = (0..6).map(|l| nexp as f64 * self.layers[l].dn.expert_bytes as f64).sum();
-            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * E as f64 * FF as f64;
+            let flops = 6.0 * nexp as f64 * cnt as f64 * 2.0 * E as f64 * crate::engine::ff() as f64;
             (bytes / best / 1e9, flops / best / 1e12)
         };
         println!("\n--- MoE down (Q8_0/Q5_0, K=1152, N=2304) ---");
@@ -1856,20 +1917,20 @@ impl Engine {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let e = &cx.e;
         if logits {
@@ -1894,7 +1955,7 @@ impl Engine {
         let e = &cx.e;
         let l = &self.layers[ip];
         let ar = self.ar;
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &self.loops[ip - crate::engine::loop_start()]);
         let cs_slot = (slot * NCH * 3) as u32;
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
@@ -2011,7 +2072,7 @@ impl Engine {
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let wo_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_attn_lora());
@@ -2053,7 +2114,7 @@ impl Engine {
         // ---- router with fused top-k (last threadgroup)
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
-        self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
+        self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, crate::engine::nexp() as u32, E as u32, x_off, ar.rlog)], rpost);
         let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
@@ -2065,7 +2126,7 @@ impl Engine {
             act_off: ar.act, wscale: self.wscale, beta: self.situ_beta, lbeta: self.situ_lbeta,
             dn_lo: l.dn.off as u32, dn_hi: (l.dn.off >> 32) as u32, dn_expert_bytes: l.dn.expert_bytes as u32, dn_row_bytes: l.dn.row_bytes,
             dn_type: l.dn.ty, out_off: Arena::vec(out), res_off: Arena::vec(mid) as i32, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
-            convw_off: l.ffn_post_conv, pad: [0; 3],
+            convw_off: l.ffn_post_conv, pad: [l.gu.ty, 0, 0],
         };
         // ---- experts
         let moe_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_moe_lora());
@@ -2077,7 +2138,7 @@ impl Engine {
             e.pso(&self.gpu.pso("k_moe_gu_lora"));
             e.bytes(&ma, 5);
             e.bytes(&la_gu, 8);
-            e.dispatch((FF / 4, TOPK, 1), 128);
+            e.dispatch((crate::engine::ff() / 4, TOPK, 1), 128);
             e.barrier();
 
             p.encode_moe_a_dec(self, e, ip, true, sel, ar.act, ar.plora_tmp);
@@ -2088,7 +2149,7 @@ impl Engine {
             e.dispatch((E / 4, 1, 1), 64);
             e.barrier();
         } else {
-            self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            self.go(e, C_GU, "k_moe_gu", &ma, (crate::engine::ff() / 4, TOPK, 1), 128);
             self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
         }
         self.last_out.set(out); self.last_mid.set(mid);
@@ -2190,23 +2251,23 @@ impl Engine {
         // Last layer: nothing after the batch reads its outputs except the final token (logits) and the conv states (last 3
         // rows of the two branch outputs). It is a full-attention layer, so K/V still cover every token, but queries, attention,
         // output projection and FFN only run from row t-8: the conv/residual chain makes rows >= t-2 of the result exact.
-        let mut trim = [0usize; N_PHYS];
-        if self.hgemm && self.tail.get() && t > 16 { trim[N_PHYS - 1] = t - 8; }
+        let mut trim = vec![0usize; crate::engine::n_phys()];
+        if self.hgemm && self.tail.get() && t > 16 { trim[crate::engine::n_phys() - 1] = t - 8; }
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
         let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in 0..crate::engine::loop_start() { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
         if logits {
             let ar = self.ar;
             let last = ((t - 1) * E) as u32;
@@ -2231,7 +2292,7 @@ impl Engine {
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
-        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &self.loops[ip - crate::engine::loop_start()]);
         let cs_slot = (slot * NCH * 3) as u32;
         let tt = t as u32;
         let es = E as u32;
@@ -2388,7 +2449,7 @@ impl Engine {
         } else {
             self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
@@ -2414,26 +2475,26 @@ impl Engine {
             b.fin
         };
         // ---- router + top-k + expert grouping
-        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_BF16, nrows: NEXP as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
-                        ldo: NEXP as u32, wsrc: 1, ..Default::default() };
-        if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, NEXP as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
+        let rs = GSeg { w_lo: l.router, w_hi: 0, row_bytes: es * 2, wtype: T_BF16, nrows: crate::engine::nexp() as u32, k: es, in_off: sh(x, E), out_off: b.rlog,
+                        ldo: crate::engine::nexp() as u32, wsrc: 1, ..Default::default() };
+        if rth { self.gemm_h(e, C_ROUTER, &[Self::hseg_pb(l.router, crate::engine::nexp() as u32, es, sh(b.fh, E / 2), b.rlog)], n); }
         else { self.gemm(e, C_ROUTER, &[rs], n); }
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: nn_, wscale: self.wscale, pad: [0; 3] };
         self.go(e, C_TOPK, "k_topk_b", &ta, (n, 1, 1), 32);
         let tile = 32usize;
         if self.hgemm {
-            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (FF / 32) as u32,
+            let ra = Route3Args { sel_off: b.sel, t: nn_, perm_off: b.perm, inv_off: b.inv, aw_off: b.aw, ind_off: b.ind, gu_y: (crate::engine::ff() / 32) as u32,
                                   dn_y: (E / 64) as u32, tiles_off: b.tl, pad: [0; 2] };
             self.go(e, C_TOPK, "k_moe_route3", &ra, (1, 1, 1), 1024);
         } else {
             let ra = RouteArgs { sel_off: b.sel, t: tt, perm_off: b.perm, inv_off: b.inv, tiles_off: b.tiles, ntiles_off: b.ntiles, tile: tile as u32, pad: 0 };
             self.go(e, C_ROUTER, "k_moe_route", &ra, (1, 1, 1), 1024);
         }
-        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let max_tiles = (t * TOPK).div_ceil(tile) + crate::engine::nexp();
         let gu = MoeGemmArgs {
             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
-            out_off: b.act, ldo: FF as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
+            wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: es, x_off: x, gather: 1, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            out_off: b.act, ldo: crate::engine::ff() as u32, situ: 1, pad: 0, beta: self.situ_beta, lbeta: self.situ_lbeta, pad2: [0.0; 2],
         };
         let mg = if self.tensor { "k_moe_gemm_t" } else { "k_moe_gemm" };
         if self.hgemm {
@@ -2452,8 +2513,8 @@ impl Engine {
                     for (c, (_, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         p.encode_moe_gu_pf_lora(self, e, ip, &g, lora_names[c], (b.ind as usize + c * 4) * 4, *tg, b.plora_tmp);
                     }
@@ -2462,8 +2523,8 @@ impl Engine {
                     for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                         let g = MoeGemmHArgs {
                             w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                            wtype: l.gu.ty, nrows: (2 * FF) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
-                            out_off: b.acth, ldo: FF as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
+                            wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: es, xh_off: b.xgh, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                            out_off: b.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: b.aw, beta: self.situ_beta, lbeta: self.situ_lbeta,
                         };
                         e.pso(&self.gpu.pso(name)); e.bytes(&g, 5);
                         e.dispatch_indirect(&self.act.borrow(), (b.ind as usize + c * 4) * 4, *tg);
@@ -2475,7 +2536,7 @@ impl Engine {
                 for (c, (name, _, tg)) in MOE_CLS.iter().enumerate() {
                     let d = MoeGemmHArgs {
                         w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                        wtype: l.dn.ty, nrows: es, k: FF as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
+                        wtype: l.dn.ty, nrows: es, k: crate::engine::ff() as u32, xh_off: b.acth, tiles_off: b.tl[c], ntiles_off: b.ind + (c * 4) as u32,
                         out_off: b.yd, ldo: es, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                     };
                     e.pso(&self.gpu.pso(name)); e.bytes(&d, 5);
@@ -2484,10 +2545,10 @@ impl Engine {
                 e.barrier();
             }
         } else {
-        self.go(e, C_GU, mg, &gu, (FF / 32, max_tiles, 1), 128);
+        self.go(e, C_GU, mg, &gu, (crate::engine::ff() / 32, max_tiles, 1), 128);
         let dn = MoeGemmArgs {
             w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty, nrows: es, k: FF as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
+            wtype: l.dn.ty, nrows: es, k: crate::engine::ff() as u32, x_off: b.act, gather: 0, perm_off: b.perm, tiles_off: b.tiles, ntiles_off: b.ntiles,
             out_off: b.yd, ldo: es, situ: 0, pad: 0, beta: 0.0, lbeta: 0.0, pad2: [0.0; 2],
         };
         self.go(e, C_DOWN, mg, &dn, (E / 64, max_tiles, 1), 128);

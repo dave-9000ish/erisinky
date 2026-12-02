@@ -524,22 +524,22 @@ impl OptArena {
         let ffn_gh = take(&mut of, cap * 32);
         d.fh = take(&mut of, cap * E / 2);
         d.b1_finc = take(&mut of, E);
-        d.rlog = take(&mut of, cap * NEXP);
+        d.rlog = take(&mut of, cap * crate::engine::nexp());
         d.sel = take(&mut of, cap * 16);
-        d.b1_act = take(&mut of, TOPK * FF);
+        d.b1_act = take(&mut of, TOPK * crate::engine::ff());
         d.perm = take(&mut of, cap * TOPK);
         d.inv = take(&mut of, cap * TOPK);
         d.aw = take(&mut of, cap * TOPK);
         d.tl = [
-            take(&mut of, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
-            take(&mut of, (NEXP + 1) * 4),
+            take(&mut of, (cap * TOPK / 128 + crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
+            take(&mut of, (crate::engine::nexp() + 1) * 4),
         ];
         d.ind = take(&mut of, 64); // 2 * 6 * 4 = 48 uints
-        d.acth = take(&mut of, cap * TOPK * FF / 2);
+        d.acth = take(&mut of, cap * TOPK * crate::engine::ff() / 2);
         d.xgh = take(&mut of, cap * TOPK * E / 2);
         d.yd = d.xgh; // xgh is dead before moe_down writes yd
         d.ffn_y = if need_chunk_y { take(&mut of, cap * E) } else { 0 };
@@ -679,14 +679,14 @@ fn enc_ctrl_dec(eng: &Engine, e: &Enc, skip: u32, d: &OptArena, jobs: &[CtrlJob]
 }
 
 fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l: &Layer, t: usize, cfg: MoeRouteCfg) {
-    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], t);
+    enc_gemm_h(eng, e, skip, C_ROUTER, &[Engine::hseg_pb(l.router, crate::engine::nexp() as u32, E as u32, d.fh, d.rlog)], t);
     let ta = TopkBArgs { logits_off: d.rlog, bias_off: l.exp_bias, sel_off: d.sel, t: t as u32, wscale: eng.wscale, pad: [0; 3] };
     enc_go(eng, e, skip, C_TOPK, "k_topk_b", &ta, (t, 1, 1), 32);
 
     if cfg.use_6class {
         let ra = Route6Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 4) as u32, (crate::engine::ff() / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 64) as u32, (E / 4) as u32, (E / 8) as u32],
             tiles_off: d.tl,
             c_dir_max: cfg.c_dir_max,
@@ -698,7 +698,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
     } else {
         let ra = Route4Args {
             sel_off: d.sel, t: t as u32, perm_off: d.perm, inv_off: d.inv, aw_off: d.aw, ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 4) as u32, (crate::engine::ff() / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: [d.tl[0], d.tl[1], d.tl[2], d.tl[3]],
         };
@@ -730,8 +730,8 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
+                    wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    out_off: d.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
                 };
                 e.pso(&eng.gpu.pso(name));
                 e.bytes(&g, 5);
@@ -743,7 +743,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
                     w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    wtype: l.dn.ty, nrows: E as u32, k: crate::engine::ff() as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&eng.gpu.pso(name));
@@ -759,8 +759,8 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
             for (c, &(name, tg)) in gu_cls.iter().enumerate() {
                 let g = MoeGemmHArgs {
                     w_lo: l.gu.off as u32, w_hi: (l.gu.off >> 32) as u32, expert_bytes: l.gu.expert_bytes as u32, row_bytes: l.gu.row_bytes,
-                    wtype: l.gu.ty, nrows: (2 * FF) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
-                    out_off: d.acth, ldo: FF as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
+                    wtype: l.gu.ty, nrows: (2 * crate::engine::ff()) as u32, k: E as u32, xh_off: d.xgh, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    out_off: d.acth, ldo: crate::engine::ff() as u32, situ: 1, aw_off: d.aw, beta: eng.situ_beta, lbeta: eng.situ_lbeta,
                 };
                 e.pso(&eng.gpu.pso(name));
                 e.bytes(&g, 5);
@@ -772,7 +772,7 @@ fn enc_moe_dispatch(eng: &Engine, e: &Enc, act: &Buf, skip: u32, d: &OptArena, l
             for (c, &(name, tg)) in dn_cls.iter().enumerate() {
                 let dn = MoeGemmHArgs {
                     w_lo: l.dn.off as u32, w_hi: (l.dn.off >> 32) as u32, expert_bytes: l.dn.expert_bytes as u32, row_bytes: l.dn.row_bytes,
-                    wtype: l.dn.ty, nrows: E as u32, k: FF as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
+                    wtype: l.dn.ty, nrows: E as u32, k: crate::engine::ff() as u32, xh_off: d.acth, tiles_off: d.tl[c], ntiles_off: d.ind + (c * 4) as u32,
                     out_off: d.yd, ldo: E as u32, situ: 0, aw_off: 0, beta: 0.0, lbeta: 0.0,
                 };
                 e.pso(&eng.gpu.pso(name));
@@ -851,7 +851,7 @@ impl MoEOptBench {
 
         let run_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &eng.layers[ip];
-            let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+            let ctl = msg.map(|_| &eng.loops[ip - crate::engine::loop_start()]);
             let es = E as u32;
 
             // 1. Attention inputs
@@ -925,7 +925,7 @@ impl MoEOptBench {
             }
 
             // 4. wo + post-conv + residual
-            let block_start = ip % BLOCK == 0;
+            let block_start = ip % crate::engine::block_size() == 0;
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
@@ -975,20 +975,20 @@ impl MoEOptBench {
             out
         };
 
-        for ip in 0..LOOP_START { cur = run_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = run_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = run_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = run_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = run_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         // Final mix + fused lm_head argmax
         let mut st: Vec<u32> = blocks.iter().map(|&v| da.vec(v)).collect();
@@ -1021,7 +1021,7 @@ impl MoEOptBench {
         e.buf(meta, 0, 7);
         let a = CopyCsArgs { dst_off: 0, n: b_len as u32, max_batch: max_batch as u32, prefix_len: 0 };
         e.bytes(&a, 5);
-        e.dispatch((NCH.div_ceil(256), b_len, N_SLOT), 256);
+        e.dispatch((NCH.div_ceil(256), b_len, crate::engine::n_slot()), 256);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -1044,8 +1044,8 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
         let da = OptArena::new(b_chk, eng.n_vocab, eng.output.rows as usize, false);
         let mut mg = MemGuard::new(max_mem);
         let act = mg.try_alloc(&eng.gpu, da.end as usize * 4, "chk_act").expect("chk_act");
-        let cs_f32 = mg.try_alloc(&eng.gpu, b_chk * CS_SEQ_ELEMS * 4, "chk_cs32").expect("chk_cs32");
-        let cs_f16 = mg.try_alloc(&eng.gpu, b_chk * CS_SEQ_ELEMS * 2, "chk_cs16").expect("chk_cs16");
+        let cs_f32 = mg.try_alloc(&eng.gpu, b_chk * crate::engine::cs_seq_elems() * 4, "chk_cs32").expect("chk_cs32");
+        let cs_f16 = mg.try_alloc(&eng.gpu, b_chk * crate::engine::cs_seq_elems() * 2, "chk_cs16").expect("chk_cs16");
         let meta = mg.try_alloc(&eng.gpu, 64 * 1024, "chk_meta").expect("chk_meta");
         let toks_in = mg.try_alloc(&eng.gpu, b_chk * 4, "chk_tin").expect("chk_tin");
         let toks_out = mg.try_alloc(&eng.gpu, b_chk * 4, "chk_tout").expect("chk_tout");
@@ -1136,8 +1136,8 @@ pub fn run_bench_moe_opt(eng: &Engine, batches: &[usize], max_mem_gb: Option<f64
         let b_len = b_len.max(1);
         let da = OptArena::new(b_len, eng.n_vocab, eng.output.rows as usize, false);
         let act_bytes = da.end as usize * 4;
-        let cs32_bytes = b_len * CS_SEQ_ELEMS * 4;
-        let cs16_bytes = b_len * CS_SEQ_ELEMS * 2;
+        let cs32_bytes = b_len * crate::engine::cs_seq_elems() * 4;
+        let cs16_bytes = b_len * crate::engine::cs_seq_elems() * 2;
         let pages_need = b_len * 2 + 8;
         let kv_bytes = pages_need * (PagedKvPool::swa_page_bytes(eng.kvb) + PagedKvPool::full_page_bytes(eng.kvb));
         let meta_u32 = 256 + b_len * (SWA_RING_BLKS + full_pt_stride + 4);
@@ -1738,8 +1738,8 @@ impl WaveSwapManager {
     ) -> Result<Duration, String> {
         let t0 = Instant::now();
         let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
-        let swa_bytes = swa_pages.len() * N_SWA * swa_slot_pb;
-        let cs_bytes = CS_SEQ_ELEMS * 2; // FP16 CS = 1.83 MiB
+        let swa_bytes = swa_pages.len() * crate::engine::n_swa() * swa_slot_pb;
+        let cs_bytes = crate::engine::cs_seq_elems() * 2; // FP16 CS = 1.83 MiB
         let sum_page_all_bytes = N_FULL * NKV * KV_PAGE_SUM_BYTES;
         let sum_bytes = sum_pids.len() * sum_page_all_bytes;
         let total_bytes = (swa_bytes + cs_bytes + sum_bytes).div_ceil(ALIGN_4K) * ALIGN_4K;
@@ -1750,7 +1750,7 @@ impl WaveSwapManager {
         // 1. SWA pages (slot-major)
         let swa_ptr = swa_buf.contents().as_ptr() as *const u8;
         for &pid in swa_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let src_off = (s * swa_cap + pid as usize) * swa_slot_pb;
                 unsafe { std::ptr::copy_nonoverlapping(swa_ptr.add(src_off), blob.as_mut_ptr().add(off), swa_slot_pb); }
                 off += swa_slot_pb;
@@ -1761,7 +1761,7 @@ impl WaveSwapManager {
         let cs_ptr = cs_hcs.contents().as_ptr() as *const u8;
         let branch_dims = [NKV * HD, NKV * HD, E, E];
         let mb = max_batch;
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let mut b_base = slot * mb * 3 * NCH;
             for &dim in &branch_dims {
                 let src_elems = b_base + (cs_slot as usize) * 3 * dim;
@@ -1850,7 +1850,7 @@ impl WaveSwapManager {
         let swa_slot_pb = PagedKvPool::slot_page_bytes(kvb);
         let swa_ptr = swa_buf.contents().as_ptr() as *mut u8;
         for &pid in swa_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let dst_off = (s * swa_cap + pid as usize) * swa_slot_pb;
                 unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr().add(off), swa_ptr.add(dst_off), swa_slot_pb); }
                 off += swa_slot_pb;
@@ -1860,7 +1860,7 @@ impl WaveSwapManager {
         let cs_ptr = cs_hcs.contents().as_ptr() as *mut u8;
         let branch_dims = [NKV * HD, NKV * HD, E, E];
         let mb = max_batch;
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let mut b_base = slot * mb * 3 * NCH;
             for &dim in &branch_dims {
                 let dst_elems = b_base + (cs_slot as usize) * 3 * dim;
@@ -1900,9 +1900,9 @@ impl WaveSwapManager {
         let inner_sc_pb = if inner_fp16 { 0 } else { 2 * NKV * KV_BLK * 2 };
         let outer_comp_pb = 2 * NKV * KV_BLK * 32;
         let outer_sc_pb = 2 * NKV * KV_BLK * 2;
-        let swa_bytes = inner_pages.len() * N_SWA * (inner_slot_pb + inner_sc_pb)
-            + outer_pages.len() * N_SWA * (outer_comp_pb + outer_sc_pb);
-        let cs_bytes = CS_SEQ_ELEMS * 2;
+        let swa_bytes = inner_pages.len() * crate::engine::n_swa() * (inner_slot_pb + inner_sc_pb)
+            + outer_pages.len() * crate::engine::n_swa() * (outer_comp_pb + outer_sc_pb);
+        let cs_bytes = crate::engine::cs_seq_elems() * 2;
         let sum_page_all_bytes = N_FULL * NKV * sum_elem_bytes;
         let sum_bytes = sum_pids.len() * sum_page_all_bytes;
         let total_bytes = (swa_bytes + cs_bytes + sum_bytes).div_ceil(ALIGN_4K) * ALIGN_4K;
@@ -1914,7 +1914,7 @@ impl WaveSwapManager {
         let in_ptr = swa_inner.contents().as_ptr() as *const u8;
         let insc_ptr = swa_inner_sc.contents().as_ptr() as *const u8;
         for &pid in inner_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let idx = s * swa_inner_cap + pid as usize;
                 unsafe {
                     std::ptr::copy_nonoverlapping(in_ptr.add(idx * inner_slot_pb), blob.as_mut_ptr().add(off), inner_slot_pb);
@@ -1930,7 +1930,7 @@ impl WaveSwapManager {
         let out_ptr = swa_outer_comp.contents().as_ptr() as *const u8;
         let outsc_ptr = swa_outer_sc.contents().as_ptr() as *const u8;
         for &pid in outer_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let idx = s * swa_outer_cap + pid as usize;
                 unsafe {
                     std::ptr::copy_nonoverlapping(out_ptr.add(idx * outer_comp_pb), blob.as_mut_ptr().add(off), outer_comp_pb);
@@ -1943,7 +1943,7 @@ impl WaveSwapManager {
         // 2. FP16 CS slot
         let cs_ptr = cs_hcs.contents().as_ptr() as *const u8;
         let branch_dims = [NKV * HD, NKV * HD, E, E];
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let mut b_base = slot * max_batch * 3 * NCH;
             for &dim in &branch_dims {
                 let src_elems = b_base + (cs_slot as usize) * 3 * dim;
@@ -2018,7 +2018,7 @@ impl WaveSwapManager {
         let in_ptr = swa_inner.contents().as_ptr() as *mut u8;
         let insc_ptr = swa_inner_sc.contents().as_ptr() as *mut u8;
         for &pid in inner_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let idx = s * swa_inner_cap + pid as usize;
                 unsafe {
                     std::ptr::copy_nonoverlapping(blob.as_ptr().add(off), in_ptr.add(idx * inner_slot_pb), inner_slot_pb);
@@ -2033,7 +2033,7 @@ impl WaveSwapManager {
         let out_ptr = swa_outer_comp.contents().as_ptr() as *mut u8;
         let outsc_ptr = swa_outer_sc.contents().as_ptr() as *mut u8;
         for &pid in outer_pages {
-            for s in 0..N_SWA {
+            for s in 0..crate::engine::n_swa() {
                 let idx = s * swa_outer_cap + pid as usize;
                 unsafe {
                     std::ptr::copy_nonoverlapping(blob.as_ptr().add(off), out_ptr.add(idx * outer_comp_pb), outer_comp_pb);
@@ -2045,7 +2045,7 @@ impl WaveSwapManager {
         }
         let cs_ptr = cs_hcs.contents().as_ptr() as *mut u8;
         let branch_dims = [NKV * HD, NKV * HD, E, E];
-        for slot in 0..N_SLOT {
+        for slot in 0..crate::engine::n_slot() {
             let mut b_base = slot * max_batch * 3 * NCH;
             for &dim in &branch_dims {
                 let dst_elems = b_base + (cs_slot as usize) * 3 * dim;
@@ -2321,10 +2321,10 @@ impl<'a> Kv256kPool<'a> {
 
     pub fn tiered_swa_inst_bytes(inner_fp16: bool) -> usize {
         let inner_elem = if inner_fp16 { 2 } else { 1 };
-        let inner_payload = SWA_INNER_BLKS * N_SWA * 2 * NKV * KV_BLK * HD * inner_elem;
-        let inner_sc = if inner_fp16 { 0 } else { SWA_INNER_BLKS * N_SWA * 2 * NKV * KV_BLK * 2 };
-        let outer_payload = SWA_OUTER_BLKS * N_SWA * 2 * NKV * KV_BLK * 32;
-        let outer_sc = SWA_OUTER_BLKS * N_SWA * 2 * NKV * KV_BLK * 2;
+        let inner_payload = SWA_INNER_BLKS * crate::engine::n_swa() * 2 * NKV * KV_BLK * HD * inner_elem;
+        let inner_sc = if inner_fp16 { 0 } else { SWA_INNER_BLKS * crate::engine::n_swa() * 2 * NKV * KV_BLK * 2 };
+        let outer_payload = SWA_OUTER_BLKS * crate::engine::n_swa() * 2 * NKV * KV_BLK * 32;
+        let outer_sc = SWA_OUTER_BLKS * crate::engine::n_swa() * 2 * NKV * KV_BLK * 2;
         inner_payload + inner_sc + outer_payload + outer_sc
     }
 
@@ -2343,7 +2343,7 @@ impl<'a> Kv256kPool<'a> {
         let act = mem.try_alloc(&eng.gpu, da.end as usize * 4, "kv256k_act")?;
 
         // 2. FP16 CS_POOL (half!) + 16 KiB static per-head DC key mean buffer
-        let cs_bytes = cfg.max_active_batch * CS_SEQ_ELEMS * 2;
+        let cs_bytes = cfg.max_active_batch * crate::engine::cs_seq_elems() * 2;
         let cs_pool_hcs = mem.try_alloc(&eng.gpu, cs_bytes, "kv256k_cs_hcs")?;
         let k_dc_mean = mem.try_alloc(&eng.gpu, N_FULL * NKV * HD * 2, "kv256k_dc_mean")?;
         unsafe { std::ptr::write_bytes(k_dc_mean.contents().as_ptr() as *mut u8, 0, k_dc_mean.length()); }
@@ -2367,14 +2367,14 @@ impl<'a> Kv256kPool<'a> {
                 let icap = cfg.max_active_batch * SWA_INNER_BLKS;
                 let ocap = cfg.max_active_batch * SWA_OUTER_BLKS;
                 let inner_elem = if cfg.swa_inner_fp16 { 2 } else { 1 };
-                let s_in = mem.try_alloc(&eng.gpu, icap * N_SWA * 2 * NKV * KV_BLK * HD * inner_elem, "kv256k_swa_inner")?;
+                let s_in = mem.try_alloc(&eng.gpu, icap * crate::engine::n_swa() * 2 * NKV * KV_BLK * HD * inner_elem, "kv256k_swa_inner")?;
                 let s_insc = mem.try_alloc(
                     &eng.gpu,
-                    if cfg.swa_inner_fp16 { 16 } else { icap * N_SWA * 2 * NKV * KV_BLK * 2 },
+                    if cfg.swa_inner_fp16 { 16 } else { icap * crate::engine::n_swa() * 2 * NKV * KV_BLK * 2 },
                     "kv256k_swa_inner_sc",
                 )?;
-                let s_oc = mem.try_alloc(&eng.gpu, ocap * N_SWA * 2 * NKV * KV_BLK * 32, "kv256k_swa_outer_comp")?;
-                let s_osc = mem.try_alloc(&eng.gpu, ocap * N_SWA * 2 * NKV * KV_BLK * 2, "kv256k_swa_outer_sc")?;
+                let s_oc = mem.try_alloc(&eng.gpu, ocap * crate::engine::n_swa() * 2 * NKV * KV_BLK * 32, "kv256k_swa_outer_comp")?;
+                let s_osc = mem.try_alloc(&eng.gpu, ocap * crate::engine::n_swa() * 2 * NKV * KV_BLK * 2, "kv256k_swa_outer_sc")?;
                 let dummy = mem.try_alloc(&eng.gpu, 16, "kv256k_swa_dummy")?;
                 (
                     dummy, 0usize, Vec::new(),
@@ -2568,7 +2568,7 @@ impl<'a> Kv256kPool<'a> {
         e.buf(&self.meta[0], 0, 7);
         let a = CopyCsArgs { dst_off: 0, n: cs_slots.len() as u32, max_batch: self.cfg.max_active_batch as u32, prefix_len: 0 };
         e.bytes(&a, 5);
-        e.dispatch((NCH.div_ceil(256), cs_slots.len(), N_SLOT), 256);
+        e.dispatch((NCH.div_ceil(256), cs_slots.len(), crate::engine::n_slot()), 256);
         e.end();
         cb.commit();
         cb.waitUntilCompleted();
@@ -2673,7 +2673,7 @@ impl<'a> Kv256kPool<'a> {
                 dst_off: 0, n: 1, max_batch: self.cfg.max_active_batch as u32, prefix_len: n_toks as u32,
             };
             e.bytes(&ca, 5);
-            e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
+            e.dispatch((NCH.div_ceil(256), 1, crate::engine::n_slot()), 256);
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -2724,7 +2724,7 @@ impl<'a> Kv256kPool<'a> {
                 pad0: 0, pad1: 0,
             };
             e.bytes(&la, 5);
-            e.dispatch((nkeys_swa, NKV, N_SWA), 128);
+            e.dispatch((nkeys_swa, NKV, crate::engine::n_swa()), 128);
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -2748,7 +2748,7 @@ impl<'a> Kv256kPool<'a> {
                 is_swa: 1, pool_cap: self.swa_cap as u32, pt_off: 0, pt_mod: SWA_RING_BLKS as u32, suf0: first_pos_swa as u32,
             };
             e.bytes(&ca, 5);
-            e.dispatch((nkeys_swa, NKV, N_SWA), 32);
+            e.dispatch((nkeys_swa, NKV, crate::engine::n_swa()), 32);
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -2778,7 +2778,7 @@ impl<'a> Kv256kPool<'a> {
             e.buf(&self.meta[1], 0, 7);
             e.buf(&self.kv_scales, 0, 8);
             e.buf(&self.k_dc_mean, 0, 10);
-            for layer_slot in 0..N_SLOT {
+            for layer_slot in 0..crate::engine::n_slot() {
                 let (is_swa, fi) = self.eng.slot_kind[layer_slot];
                 if is_swa { continue; }
                 let fa = Fp16ToWhtArgs {
@@ -2937,7 +2937,7 @@ impl<'a> Kv256kPool<'a> {
                     prefix_len: end_pos as u32,
                 };
                 e.bytes(&ca, 5);
-                e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
+                e.dispatch((NCH.div_ceil(256), 1, crate::engine::n_slot()), 256);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -2992,7 +2992,7 @@ impl<'a> Kv256kPool<'a> {
                         pad0: 0,
                     };
                     e.bytes(&ca, 5);
-                    e.dispatch((jobs.len() * KV_BLK, NKV, N_SWA), 128);
+                    e.dispatch((jobs.len() * KV_BLK, NKV, crate::engine::n_swa()), 128);
                     e.end();
                     cb.commit();
                     cb.waitUntilCompleted();
@@ -3030,7 +3030,7 @@ impl<'a> Kv256kPool<'a> {
                         pad0: 0, pad1: 0,
                     };
                     e.bytes(&la, 5);
-                    e.dispatch((count, NKV, N_SWA), 128);
+                    e.dispatch((count, NKV, crate::engine::n_swa()), 128);
                     e.end();
                     cb.commit();
                     cb.waitUntilCompleted();
@@ -3091,7 +3091,7 @@ impl<'a> Kv256kPool<'a> {
                     is_swa: 1, pool_cap: self.swa_cap as u32, pt_off: 0, pt_mod: SWA_RING_BLKS as u32, suf0: swa_src_first_pos as u32,
                 };
                 e.bytes(&ca, 5);
-                e.dispatch((swa_nkeys, NKV, N_SWA), 32);
+                e.dispatch((swa_nkeys, NKV, crate::engine::n_swa()), 32);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -3132,7 +3132,7 @@ impl<'a> Kv256kPool<'a> {
             e.buf(&self.meta[1], 0, 7);
             e.buf(&self.kv_scales, 0, 8);
             e.buf(&self.k_dc_mean, 0, 10);
-            for layer_slot in 0..N_SLOT {
+            for layer_slot in 0..crate::engine::n_slot() {
                 let (is_swa, fi) = self.eng.slot_kind[layer_slot];
                 if is_swa { continue; }
                 let fa = Fp16ToWhtArgs {
@@ -3328,7 +3328,7 @@ impl<'a> Kv256kPool<'a> {
 
             let run_chunk_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
                 let l = &self.eng.layers[ip];
-                let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
+                let ctl = msg.map(|_| &self.eng.loops[ip - crate::engine::loop_start()]);
                 let es = E as u32;
 
                 // 1. Attention input mix
@@ -3439,7 +3439,7 @@ impl<'a> Kv256kPool<'a> {
 
                 // 4. wo + FP16 CS chunk post-conv + ring state update
                 enc_gemm_h(self.eng, &e, 0, C_WO, &[Engine::hseg(&l.wo, da.agh, da.wo_y)], t);
-                let block_start = ip % BLOCK == 0;
+                let block_start = ip % crate::engine::block_size() == 0;
                 let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
                 let mid = va.alloc(&live);
                 let cv = ChunkConvHcsArgs {
@@ -3491,20 +3491,20 @@ impl<'a> Kv256kPool<'a> {
                 out
             };
 
-            for ip in 0..LOOP_START { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+            for ip in 0..crate::engine::loop_start() { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             let prelude = cur;
             let prelude_blocks = blocks.clone();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            for pass in 0..crate::engine::n_pass() {
                 if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
                 let msg = if pass > 0 { Some(bank) } else { None };
                 let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-                for ip in LOOP_START..LOOP_END {
+                for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                     cur = run_chunk_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
                 }
                 bank = (blocks[prelude_blocks.len() + 1], cur);
             }
-            for ip in LOOP_END..N_PHYS { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+            for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -3721,7 +3721,7 @@ impl<'a> Kv256kPool<'a> {
 
             let run_chunk_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
                 let l = &self.eng.layers[ip];
-                let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
+                let ctl = msg.map(|_| &self.eng.loops[ip - crate::engine::loop_start()]);
                 let es = E as u32;
 
                 // 1. Attention input mix
@@ -3905,7 +3905,7 @@ impl<'a> Kv256kPool<'a> {
 
                 // 4. wo + FP16 CS chunk post-conv + ring state update
                 enc_gemm_h(self.eng, &e, 0, C_WO, &[Engine::hseg(&l.wo, da.agh, da.wo_y)], t);
-                let block_start = ip % BLOCK == 0;
+                let block_start = ip % crate::engine::block_size() == 0;
                 let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
                 let mid = va.alloc(&live);
                 let cv = ChunkConvHcsArgs {
@@ -3957,20 +3957,20 @@ impl<'a> Kv256kPool<'a> {
                 out
             };
 
-            for ip in 0..LOOP_START { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+            for ip in 0..crate::engine::loop_start() { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             let prelude = cur;
             let prelude_blocks = blocks.clone();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            for pass in 0..crate::engine::n_pass() {
                 if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
                 let msg = if pass > 0 { Some(bank) } else { None };
                 let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-                for ip in LOOP_START..LOOP_END {
+                for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                     cur = run_chunk_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
                 }
                 bank = (blocks[prelude_blocks.len() + 1], cur);
             }
-            for ip in LOOP_END..N_PHYS { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+            for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = run_chunk_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
             e.end();
             cb.commit();
             cb.waitUntilCompleted();
@@ -4109,7 +4109,7 @@ impl<'a> Kv256kPool<'a> {
                 dst_pid_off: ml.swa_grad_dst,
                 pad0: 0,
             };
-            enc_go(self.eng, &e, skip, C_KVPREP, "k_swa_compress_outer", &ca, (grad_jobs.len() * KV_BLK, NKV, N_SWA), 128);
+            enc_go(self.eng, &e, skip, C_KVPREP, "k_swa_compress_outer", &ca, (grad_jobs.len() * KV_BLK, NKV, crate::engine::n_swa()), 128);
         }
 
         // Bind input tokens at buffer(6) right before k_embed!
@@ -4137,7 +4137,7 @@ impl<'a> Kv256kPool<'a> {
 
         let run_dec_layer = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &self.eng.layers[ip];
-            let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
+            let ctl = msg.map(|_| &self.eng.loops[ip - crate::engine::loop_start()]);
             let es = E as u32;
 
             // 1. Attention inputs
@@ -4288,7 +4288,7 @@ impl<'a> Kv256kPool<'a> {
             }
 
             // 4. wo + FP16 CS post-conv + residual
-            let block_start = ip % BLOCK == 0;
+            let block_start = ip % crate::engine::block_size() == 0;
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
@@ -4326,20 +4326,20 @@ impl<'a> Kv256kPool<'a> {
             out
         };
 
-        for ip in 0..LOOP_START { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = run_dec_layer(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = run_dec_layer(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         let mut st: Vec<u32> = blocks.iter().map(|&v| da.vec(v)).collect(); st.push(da.vec(cur));
         let mut jo = self.eng.mix_job_off(&st, self.eng.output_res_query as i32, 1, &[da.fin], &[self.eng.output_norm as i32], E as u32);
@@ -4395,7 +4395,7 @@ impl<'a> Kv256kPool<'a> {
 
         let run_layer_mv = |slot: usize, ip: usize, cur_v: usize, blks: &mut Vec<usize>, msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]| -> usize {
             let l = &self.eng.layers[ip];
-            let ctl = msg.map(|_| &self.eng.loops[ip - LOOP_START]);
+            let ctl = msg.map(|_| &self.eng.loops[ip - crate::engine::loop_start()]);
 
             // 1. Attention inputs: depth mix (+ loop controllers via k_mv + k_ctrl_apply)
             let norms: [i32; 3] = if l.swa { [l.attn_norm; 3] } else { [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm] };
@@ -4556,7 +4556,7 @@ impl<'a> Kv256kPool<'a> {
 
             // 4. wo streaming Q4_K matvec (reads half agh directly) + fused FP16 CS branch-2 ring post-conv + residual
             debug_assert_eq!(l.wo.ty, crate::gguf::T_Q4_K);
-            let block_start = ip % BLOCK == 0;
+            let block_start = ip % crate::engine::block_size() == 0;
             let mut live: Vec<usize> = blks.clone(); live.push(cur_v); live.extend_from_slice(pinned);
             let mid = va.alloc(&live);
             let wo = WoPostArgs {
@@ -4596,7 +4596,7 @@ impl<'a> Kv256kPool<'a> {
                 post: (!self.eng.sep_topk) as u32, ctr: 12,
                 bias_off: l.exp_bias, sel_off: da.sel, wscale: self.eng.wscale, ..Default::default()
             };
-            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, NEXP as u32, E as u32, x_off, da.rlog)], rpost);
+            enc_mv_post(self.eng, e, skip, C_ROUTER, &[Engine::seg_pb(l.router, crate::engine::nexp() as u32, E as u32, x_off, da.rlog)], rpost);
             if !self.eng.sep_topk {
                 e.buf(&self.meta[meta_idx], 0, 7);
             } else {
@@ -4613,9 +4613,10 @@ impl<'a> Kv256kPool<'a> {
                 norm_off: -1, ss_off: -1, ss_n: 0, eps: self.eng.eps,
                 gu_lo: l.gu.off as u32, gu_hi: (l.gu.off >> 32) as u32, gu_expert_bytes: l.gu.expert_bytes as u32, gu_row_bytes: l.gu.row_bytes,
                 act_off: da.b1_act, wscale: self.eng.wscale, beta: self.eng.situ_beta, lbeta: self.eng.situ_lbeta,
+                pad: [l.gu.ty, 0, 0],
                 ..Default::default()
             };
-            enc_go(self.eng, e, skip, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            enc_go(self.eng, e, skip, C_GU, "k_moe_gu", &ma, (crate::engine::ff() / 4, TOPK, 1), 128);
 
             let dn = MoeDownHcsArgs {
                 sel_off: da.sel, act_off: da.b1_act,
@@ -4631,20 +4632,20 @@ impl<'a> Kv256kPool<'a> {
             out
         };
 
-        for ip in 0..LOOP_START { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in 0..crate::engine::loop_start() { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        for pass in 0..crate::engine::n_pass() {
             if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
             let msg = if pass > 0 { Some(bank) } else { None };
             let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
+            for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                 cur = run_layer_mv(slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
             }
             bank = (blocks[prelude_blocks.len() + 1], cur);
         }
-        for ip in LOOP_END..N_PHYS { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        for ip in crate::engine::loop_end()..crate::engine::n_phys() { cur = run_layer_mv(ip, ip, cur, &mut blocks, None, &mut va, &[]); }
 
         // Final Output Mix + streaming Q6_K LM Head (+ two-stage argmax if requested)
         let mut st: Vec<u32> = blocks.iter().map(|&v| da.vec(v)).collect(); st.push(da.vec(cur));
@@ -5374,12 +5375,12 @@ pub fn run_bench_256k(
              kv_mode_name(kv_bits));
     let swa_tiered_inst = Kv256kPool::tiered_swa_inst_bytes(false);
     let swa_legacy_fp16 = SWA_RING_BLKS * PagedKvPool::swa_page_bytes(2);
-    let cs_per_inst = CS_SEQ_ELEMS * 2;
+    let cs_per_inst = crate::engine::cs_seq_elems() * 2;
     let sum_wht2_inst = n_pages_256k * Kv256kPool::summary_page_bytes_for(true);
     let hot_local_per_inst = (EXT / page_toks + 1) * Kv256kPool::full_comp_page_bytes(page_toks, kv_bits);
     let hot_ret_16_inst = top_k_pages.min(16).min(n_pages_256k) * Kv256kPool::full_comp_page_bytes(page_toks, kv_bits);
     let active_inst = swa_tiered_inst + cs_per_inst + sum_wht2_inst + hot_local_per_inst + hot_ret_16_inst;
-    let dense_fp16_inst = swa_legacy_fp16 + CS_SEQ_ELEMS * 4 + ctx_len * N_FULL * 2 * NKV * HD * 2;
+    let dense_fp16_inst = swa_legacy_fp16 + crate::engine::cs_seq_elems() * 4 + ctx_len * N_FULL * 2 * NKV * HD * 2;
     println!("  Per-256K-instance RAM (independent): TierSWA={:.1} MiB (vs {:.1} FP16) | FP16_CS={:.2} MiB | WHT2_Idx={:.1} MiB | HotLoc={:.1} MiB | HotRet={:.1} MiB => {:.1} MiB active ({:.1}x vs {:.0} MiB FP16!)",
              swa_tiered_inst as f64 / 1048576.0, swa_legacy_fp16 as f64 / 1048576.0,
              cs_per_inst as f64 / 1048576.0, sum_wht2_inst as f64 / 1048576.0,
@@ -5675,7 +5676,7 @@ fn ingest_chunk_into_pool(
         e.buf(&pool.meta[1], 0, 7);
         e.buf(&pool.kv_scales, 0, 8);
         e.buf(&pool.k_dc_mean, 0, 10);
-        for layer_slot in 0..N_SLOT {
+        for layer_slot in 0..crate::engine::n_slot() {
             let (is_swa, fi) = eng.slot_kind[layer_slot];
             if is_swa { continue; }
             let fa = Fp16ToWhtArgs {
@@ -6062,7 +6063,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                 e.buf(&pool.cs_pool_hcs, 0, 8);
                 let ca = CopyCsArgs { dst_off: 0, n: 1, max_batch: 1, prefix_len: target_pos as u32 };
                 e.bytes(&ca, 5);
-                e.dispatch((NCH.div_ceil(256), 1, N_SLOT), 256);
+                e.dispatch((NCH.div_ceil(256), 1, crate::engine::n_slot()), 256);
                 e.end();
                 cb.commit();
                 cb.waitUntilCompleted();
@@ -6097,7 +6098,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
                     pad0: 0, pad1: 0,
                 };
                 e2.bytes(&la, 5);
-                e2.dispatch((EXT, NKV, N_SWA), 128);
+                e2.dispatch((EXT, NKV, crate::engine::n_swa()), 128);
                 e2.end();
                 cb2.commit();
                 cb2.waitUntilCompleted();
@@ -6301,9 +6302,9 @@ mod tests {
                 ffn.extend_from_slice(&[
                     ("fin", d.fin, cap * E),
                     ("b1_finc", d.b1_finc, E),
-                    ("rlog", d.rlog, cap * NEXP),
+                    ("rlog", d.rlog, cap * crate::engine::nexp()),
                     ("sel", d.sel, cap * 16),
-                    ("b1_act", d.b1_act, TOPK * FF),
+                    ("b1_act", d.b1_act, TOPK * crate::engine::ff()),
                 ]);
                 assert_disjoint(d.end, &ffn);
 

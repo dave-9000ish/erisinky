@@ -648,7 +648,7 @@ impl MsAdapter {
         };
 
         // 1. Patch per-layer short conv weights + attn_res queries
-        for i in 0..N_PHYS {
+        for i in 0..crate::engine::n_phys() {
             let l = &eng.layers[i];
             if let Some(b) = slice_of(&format!("layers.{i}.k_sconv.weight")) {
                 patch_conv_soa(l.k_conv, l.k_conv_t, b);
@@ -680,7 +680,7 @@ impl MsAdapter {
             slice_of("middle_cycle_cross_pass_kv_queries"),
         ) {
             let row_b = E * 4;
-            for i in 0..(LOOP_END - LOOP_START) {
+            for i in 0..(crate::engine::loop_end() - crate::engine::loop_start()) {
                 let dst = eng.loops[i].msg_query;
                 unsafe {
                     std::ptr::copy_nonoverlapping(q_bytes.as_ptr().add((2 * i) * row_b), pb_ptr.add(dst as usize), row_b);
@@ -710,8 +710,8 @@ impl MsAdapter {
             }
         };
 
-        let mut layers = Vec::with_capacity(N_PHYS);
-        for i in 0..N_PHYS {
+        let mut layers = Vec::with_capacity(crate::engine::n_phys());
+        for i in 0..crate::engine::n_phys() {
             let p = format!("layers.{i}");
             let mut ll = LayerLora {
                 wq: get_lora(&format!("{p}.wq")),
@@ -723,7 +723,7 @@ impl MsAdapter {
                 sink: get_lora(&format!("{p}.attn_sink_proj")),
                 ctrl: [CtrlLora::default(); 4],
             };
-            if (LOOP_START..LOOP_END).contains(&i) {
+            if (crate::engine::loop_start()..crate::engine::loop_end()).contains(&i) {
                 let cnames = ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"];
                 for (c, cname) in cnames.iter().enumerate() {
                     ll.ctrl[c] = CtrlLora {
@@ -902,19 +902,19 @@ impl MsArena {
         // FFN scratch
         a.fin = take(&mut o, cap * E);
         a.fh = take(&mut o, cap * E / 2);
-        a.rlog = take(&mut o, cap * NEXP);
+        a.rlog = take(&mut o, cap * crate::engine::nexp());
         a.sel = take(&mut o, cap * 16);
         a.perm = take(&mut o, cap * TOPK);
         a.inv = take(&mut o, cap * TOPK);
         a.aw = take(&mut o, cap * TOPK);
         a.tl = [
-            take(&mut o, (cap * TOPK / 128 + NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
-            take(&mut o, (NEXP + 1) * 4),
+            take(&mut o, (cap * TOPK / 128 + crate::engine::nexp() + 1) * 4),
+            take(&mut o, (crate::engine::nexp() + 1) * 4),
+            take(&mut o, (crate::engine::nexp() + 1) * 4),
+            take(&mut o, (crate::engine::nexp() + 1) * 4),
         ];
         a.ind = take(&mut o, 64);
-        a.acth = take(&mut o, cap * TOPK * FF / 2);
+        a.acth = take(&mut o, cap * TOPK * crate::engine::ff() / 2);
         a.xgh = take(&mut o, cap * TOPK * E / 2);
         a.yd = a.xgh;
 
@@ -1116,11 +1116,11 @@ impl<'a> MsEngine<'a> {
         let max_kv = max_kv.clamp(512, 8192);
         let init_cap = 512usize.min(max_kv);
         let n_swa = eng.slot_kind.iter().filter(|k| k.0).count();
-        let n_full = N_SLOT - n_swa;
+        let n_full = crate::engine::n_slot() - n_swa;
 
         let arena = MsArena::new(eng.n_vocab);
         let act = eng.gpu.buffer(arena.total as usize * 4);
-        let cs_pool = eng.gpu.buffer(N_SLOT * MS_CHANNELS * 3 * NCH * 4);
+        let cs_pool = eng.gpu.buffer(crate::engine::n_slot() * MS_CHANNELS * 3 * NCH * 4);
         let kv_swa = eng.gpu.buffer(n_swa * 2 * NKV * init_cap * HD * 2);
         let kv_full = eng.gpu.buffer(n_full * 2 * NKV * init_cap * HD * 2);
         let kv_ticks_buf = eng.gpu.buffer(init_cap * 4);
@@ -1217,7 +1217,7 @@ impl<'a> MsEngine<'a> {
         eprintln!(
             "[multistream] cached {}-token native preamble snapshot ({:.1} MiB) in {:.2?}",
             preamble_toks.len(),
-            (n_kv * N_SLOT * 2 * NKV * HD * 2 + self.cs_pool.length()) as f64 / (1 << 20) as f64,
+            (n_kv * crate::engine::n_slot() * 2 * NKV * HD * 2 + self.cs_pool.length()) as f64 / (1 << 20) as f64,
             t0.elapsed()
         );
     }
@@ -1492,7 +1492,7 @@ impl<'a> MsEngine<'a> {
 
     fn moe_4class(&self, e: &Enc, l: &Layer, m: usize) {
         let d = self.arena;
-        self.gemm_h(e, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], m);
+        self.gemm_h(e, &[Engine::hseg_pb(l.router, crate::engine::nexp() as u32, E as u32, d.fh, d.rlog)], m);
         let ta = TopkBArgs {
             logits_off: d.rlog,
             bias_off: l.exp_bias,
@@ -1509,7 +1509,7 @@ impl<'a> MsEngine<'a> {
             inv_off: d.inv,
             aw_off: d.aw,
             ind_off: d.ind,
-            gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+            gu_y: [(crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 4) as u32, (crate::engine::ff() / 4) as u32],
             dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
             tiles_off: d.tl,
         };
@@ -1547,13 +1547,13 @@ impl<'a> MsEngine<'a> {
                 expert_bytes: l.gu.expert_bytes as u32,
                 row_bytes: l.gu.row_bytes,
                 wtype: l.gu.ty,
-                nrows: (2 * FF) as u32,
+                nrows: (2 * crate::engine::ff()) as u32,
                 k: E as u32,
                 xh_off: d.xgh,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.acth,
-                ldo: FF as u32,
+                ldo: crate::engine::ff() as u32,
                 situ: 1,
                 aw_off: d.aw,
                 beta: self.eng.situ_beta,
@@ -1573,7 +1573,7 @@ impl<'a> MsEngine<'a> {
                 row_bytes: l.dn.row_bytes,
                 wtype: l.dn.ty,
                 nrows: E as u32,
-                k: FF as u32,
+                k: crate::engine::ff() as u32,
                 xh_off: d.acth,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
@@ -1610,7 +1610,7 @@ impl<'a> MsEngine<'a> {
         let l = &eng.layers[ip];
         let ll = &self.adapter.layers[ip];
         let d = self.arena;
-        let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+        let ctl = msg.map(|_| &eng.loops[ip - crate::engine::loop_start()]);
         let es = E as u32;
 
         // ---- 1. Attention input depth mix + optional loop controllers -> half d.xh[0..3]
@@ -1730,7 +1730,7 @@ impl<'a> MsEngine<'a> {
         self.go(e, "k_ms_kv_attn", &aa, (NKV, m, 1), 128);
 
         // ---- 4. wo GEMM -> d.wo_y + wo LoRA + column-mode attn_sconv + optional residual -> vec(mid)
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
         let mut live: Vec<usize> = blocks.clone();
         live.push(cur);
         live.extend_from_slice(pinned);
@@ -1895,13 +1895,13 @@ impl<'a> MsEngine<'a> {
             let mut va = VecAlloc { next: 1, n: B_NVEC };
             let mut blocks: Vec<usize> = Vec::new();
             let mut cur = 0usize;
-            for ip in 0..LOOP_START {
+            for ip in 0..crate::engine::loop_start() {
                 cur = self.run_layer(&e, m, swa_j_start, ip, ip, 0, cur, &mut blocks, None, &mut va, &[]);
             }
             let prelude = cur;
             let prelude_blocks = blocks.clone();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            for pass in 0..crate::engine::n_pass() {
                 if pass > 0 {
                     cur = prelude;
                     blocks = prelude_blocks.clone();
@@ -1915,7 +1915,7 @@ impl<'a> MsEngine<'a> {
                     }
                     p
                 };
-                for ip in LOOP_START..LOOP_END {
+                for ip in crate::engine::loop_start()..crate::engine::loop_end() {
                     cur = self.run_layer(
                         &e,
                         m,
@@ -1932,7 +1932,7 @@ impl<'a> MsEngine<'a> {
                 }
                 bank = (blocks[prelude_blocks.len() + 1], cur);
             }
-            for ip in LOOP_END..N_PHYS {
+            for ip in crate::engine::loop_end()..crate::engine::n_phys() {
                 cur = self.run_layer(&e, m, swa_j_start, ip, ip, 0, cur, &mut blocks, None, &mut va, &[]);
             }
 

@@ -312,15 +312,15 @@ impl OffloadPolicy {
         let mut m = [false; N_PHYS];
         match self {
             OffloadPolicy::PreludeCoda => {
-                for ip in 0..LOOP_START {
+                for ip in 0..crate::engine::loop_start() {
                     m[ip] = true;
                 }
-                for ip in LOOP_END..N_PHYS {
+                for ip in crate::engine::loop_end()..crate::engine::n_phys() {
                     m[ip] = true;
                 }
             }
             OffloadPolicy::HalfNonLoop => {
-                for ip in 0..LOOP_START {
+                for ip in 0..crate::engine::loop_start() {
                     m[ip] = true;
                 }
             }
@@ -379,8 +379,8 @@ pub fn evict_offloaded_mmap(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> u64 
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.off, l.gu.expert_bytes * crate::engine::nexp() as u64),
+            (l.dn.off, l.dn.expert_bytes * crate::engine::nexp() as u64),
         ] {
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, eng.g.map_len) {
                 let len = end - start;
@@ -427,8 +427,8 @@ pub fn measure_ram(eng: &Engine, offload_mask: &[bool; N_PHYS]) -> RamStats {
         }
         let l = &eng.layers[ip];
         for (foff, nbytes) in [
-            (l.gu.off, l.gu.expert_bytes * NEXP as u64),
-            (l.dn.off, l.dn.expert_bytes * NEXP as u64),
+            (l.gu.off, l.gu.expert_bytes * crate::engine::nexp() as u64),
+            (l.dn.off, l.dn.expert_bytes * crate::engine::nexp() as u64),
         ] {
             offloaded_logical_bytes += nbytes;
             if let Some((start, end)) = interior_page_range(foff, nbytes, page, n_pages * page) {
@@ -693,7 +693,7 @@ fn coalesce_expert_runs(experts: &[usize]) -> Vec<(usize, usize)> {
     if experts.is_empty() {
         return Vec::new();
     }
-    let mut sorted: Vec<usize> = experts.iter().copied().filter(|&e| e < NEXP).collect();
+    let mut sorted: Vec<usize> = experts.iter().copied().filter(|&e| e < crate::engine::nexp()).collect();
     sorted.sort_unstable();
     sorted.dedup();
     let mut runs = Vec::new();
@@ -759,10 +759,10 @@ impl DiskExpertLoader {
             stg_bytes: 0,
         }; N_PHYS];
         let mut max_stg = 0u64;
-        for ip in 0..N_PHYS {
+        for ip in 0..crate::engine::n_phys() {
             let l = &eng.layers[ip];
-            let gu_total = l.gu.expert_bytes * NEXP as u64;
-            let dn_total = l.dn.expert_bytes * NEXP as u64;
+            let gu_total = l.gu.expert_bytes * crate::engine::nexp() as u64;
+            let dn_total = l.dn.expert_bytes * crate::engine::nexp() as u64;
             let dn_stg_off = gu_total.div_ceil(4096) * 4096;
             let stg_bytes = dn_stg_off + dn_total;
             assert!(
@@ -865,7 +865,7 @@ impl DiskExpertLoader {
     /// Asynchronously prefetch full layer `ip` (`gu` + `dn`) into `stg[buf_idx]` on background threads.
     /// Caller MUST guarantee the GPU is no longer reading `stg[buf_idx]`.
     pub fn prefetch_layer(&mut self, ip: usize, buf_idx: usize) {
-        assert!(buf_idx < 2 && ip < N_PHYS);
+        assert!(buf_idx < 2 && ip < crate::engine::n_phys());
         assert!(!self.in_flight[buf_idx], "staging slot {buf_idx} already has an in-flight prefetch");
         {
             let (ref lock, _) = *self.done_slots;
@@ -882,7 +882,7 @@ impl DiskExpertLoader {
 
     /// Asynchronously prefetch only `active_experts` of layer `ip` into their exact offsets in `stg[buf_idx]`.
     pub fn prefetch_sparse_experts(&mut self, ip: usize, buf_idx: usize, active_experts: &[usize]) {
-        assert!(buf_idx < 2 && ip < N_PHYS);
+        assert!(buf_idx < 2 && ip < crate::engine::n_phys());
         assert!(!self.in_flight[buf_idx], "staging slot {buf_idx} already has an in-flight prefetch");
         {
             let (ref lock, _) = *self.done_slots;
@@ -915,7 +915,7 @@ impl DiskExpertLoader {
 
     /// Synchronously load ONLY `active_experts` of layer `ip` via parallel `F_NOCACHE pread` into `stg[buf_idx]`.
     pub fn load_sparse_experts(&mut self, ip: usize, buf_idx: usize, active_experts: &[usize]) -> (u64, Duration) {
-        assert!(buf_idx < 2 && ip < N_PHYS);
+        assert!(buf_idx < 2 && ip < crate::engine::n_phys());
         assert!(!self.in_flight[buf_idx], "staging slot {buf_idx} is in-flight");
         if active_experts.is_empty() {
             return (0, Duration::ZERO);
@@ -929,7 +929,7 @@ impl DiskExpertLoader {
     /// Synchronously load full layer `ip` into `stg[buf_idx]`.
     #[allow(dead_code)]
     pub fn load_full_layer_sync(&mut self, ip: usize, buf_idx: usize) -> (u64, Duration) {
-        assert!(buf_idx < 2 && ip < N_PHYS);
+        assert!(buf_idx < 2 && ip < crate::engine::n_phys());
         assert!(!self.in_flight[buf_idx], "staging slot {buf_idx} is in-flight");
         let t0 = Instant::now();
         let tasks = build_full_layer_tasks(&self.specs[ip], self.stg_ptrs[buf_idx]);
@@ -1004,7 +1004,7 @@ pub fn calibrate_ssd(eng: &Engine) -> SsdCalibResult {
         let pool = WorkerPool::new(Arc::clone(&file), nt);
 
         // 1. Sequential full-layer read (cycle physical layers so SSD SLC/DRAM isn't re-hit on same LBA)
-        let seq_ip = (ti * 4) % N_PHYS;
+        let seq_ip = (ti * 4) % crate::engine::n_phys();
         let seq_tasks = build_full_layer_tasks(&specs[seq_ip], base);
         let t0 = Instant::now();
         let seq_bytes = pool.execute(seq_tasks).expect("calib seq pread");
@@ -1012,8 +1012,8 @@ pub fn calibrate_ssd(eng: &Engine) -> SsdCalibResult {
         let seq_gibs = seq_bytes as f64 / (1u64 << 30) as f64 / seq_s;
 
         // 2. Random-expert sparse read: 32 scattered experts from another layer (~170 MiB)
-        let rand_ip = (seq_ip + 7) % N_PHYS;
-        let rand_exps: Vec<usize> = (0..32).map(|k| (k * 37 + ti * 13) % NEXP).collect();
+        let rand_ip = (seq_ip + 7) % crate::engine::n_phys();
+        let rand_exps: Vec<usize> = (0..32).map(|k| (k * 37 + ti * 13) % crate::engine::nexp()).collect();
         let rand_tasks = build_sparse_tasks(&specs[rand_ip], base, &rand_exps);
         let t1 = Instant::now();
         let rand_bytes = pool.execute(rand_tasks).expect("calib rand pread");
@@ -1071,7 +1071,7 @@ fn encode_layer_pre_moe(
     let eng = be.eng;
     let l = &eng.layers[ip];
     let d = be.da;
-    let ctl = msg.map(|_| &eng.loops[ip - LOOP_START]);
+    let ctl = msg.map(|_| &eng.loops[ip - crate::engine::loop_start()]);
     let es = E as u32;
 
     // 1. Attention inputs (depth mix + optional loop controller -> half xh[0..3])
@@ -1222,7 +1222,7 @@ fn encode_layer_pre_moe(
     }
 
     // 4. Fused wo GEMM + vectorized SoA ring post-conv + optional residual -> vec(mid)
-    let block_start = ip % BLOCK == 0;
+    let block_start = ip % crate::engine::block_size() == 0;
     let wo = WoPostArgs {
         w_lo: l.wo.off as u32,
         w_hi: (l.wo.off >> 32) as u32,
@@ -1266,7 +1266,7 @@ fn encode_layer_pre_moe(
     }
 
     // 6a. Router + TopK + Route4 + Gather (all read PB / act only, never expert weights!)
-    be.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, NEXP as u32, E as u32, d.fh, d.rlog)], b_len);
+    be.gemm_h(e, C_ROUTER, &[Engine::hseg_pb(l.router, crate::engine::nexp() as u32, E as u32, d.fh, d.rlog)], b_len);
     let ta = TopkBArgs {
         logits_off: d.rlog,
         bias_off: l.exp_bias,
@@ -1283,7 +1283,7 @@ fn encode_layer_pre_moe(
         inv_off: d.inv,
         aw_off: d.aw,
         ind_off: d.ind,
-        gu_y: [(FF / 32) as u32, (FF / 32) as u32, (FF / 4) as u32, (FF / 4) as u32],
+        gu_y: [(crate::engine::ff() / 32) as u32, (crate::engine::ff() / 32) as u32, (crate::engine::ff() / 4) as u32, (crate::engine::ff() / 4) as u32],
         dn_y: [(E / 64) as u32, (E / 64) as u32, (E / 8) as u32, (E / 8) as u32],
         tiles_off: d.tl,
     };
@@ -1329,13 +1329,13 @@ fn encode_layer_post_moe(
                 expert_bytes: l.gu.expert_bytes as u32,
                 row_bytes: l.gu.row_bytes,
                 wtype: l.gu.ty,
-                nrows: (2 * FF) as u32,
+                nrows: (2 * crate::engine::ff()) as u32,
                 k: E as u32,
                 xh_off: d.xgh,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
                 out_off: d.acth,
-                ldo: FF as u32,
+                ldo: crate::engine::ff() as u32,
                 situ: 1,
                 aw_off: d.aw,
                 beta: eng.situ_beta,
@@ -1357,7 +1357,7 @@ fn encode_layer_post_moe(
                 row_bytes: l.dn.row_bytes,
                 wtype: l.dn.ty,
                 nrows: E as u32,
-                k: FF as u32,
+                k: crate::engine::ff() as u32,
                 xh_off: d.acth,
                 tiles_off: d.tl[c],
                 ntiles_off: d.ind + (c * 4) as u32,
@@ -1511,7 +1511,7 @@ fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u6
     for t in 0..b_len {
         for k in 0..TOPK {
             let e = unsafe { *p.add(t * 16 + k) as usize };
-            if e < NEXP {
+            if e < crate::engine::nexp() {
                 seen[e] = true;
                 if let Some(h) = hist.as_deref_mut() {
                     h[e] += 1;
@@ -1519,7 +1519,7 @@ fn read_active_experts(be: &BatchEngine, b_len: usize, mut hist: Option<&mut [u6
             }
         }
     }
-    (0..NEXP).filter(|&e| seen[e]).collect()
+    (0..crate::engine::nexp()).filter(|&e| seen[e]).collect()
 }
 
 /// Sum GPU execution time across a completed list of Metal command buffers.
@@ -1562,11 +1562,11 @@ fn build_schedule(macro_mode: bool) -> FullSchedule {
     let mut va = VecAlloc { next: 1, n: if macro_mode { B_NVEC_LIVE } else { B_NVEC } };
     let mut blocks: Vec<usize> = Vec::new();
     let mut cur = 0usize;
-    let mut execs = Vec::with_capacity(N_SLOT);
+    let mut execs = Vec::with_capacity(crate::engine::n_slot());
 
     let mut push_one = |slot: usize, ip: usize, cur: &mut usize, blocks: &mut Vec<usize>, msg: Option<(usize, usize)>, pinned: &[usize]| {
         let blocks_before = blocks.clone();
-        let block_start = ip % BLOCK == 0;
+        let block_start = ip % crate::engine::block_size() == 0;
 
         // Deduplicated live vectors read by this layer
         let mut load_vecs: Vec<usize> = Vec::with_capacity(B_NVEC_LIVE);
@@ -1612,13 +1612,13 @@ fn build_schedule(macro_mode: bool) -> FullSchedule {
         *cur = out;
     };
 
-    for ip in 0..LOOP_START {
+    for ip in 0..crate::engine::loop_start() {
         push_one(ip, ip, &mut cur, &mut blocks, None, &[]);
     }
     let prelude = cur;
     let prelude_blocks = blocks.clone();
     let mut bank = (0usize, 0usize);
-    for pass in 0..N_PASS {
+    for pass in 0..crate::engine::n_pass() {
         if pass > 0 {
             cur = prelude;
             blocks = prelude_blocks.clone();
@@ -1632,12 +1632,12 @@ fn build_schedule(macro_mode: bool) -> FullSchedule {
             }
             p
         };
-        for ip in LOOP_START..LOOP_END {
+        for ip in crate::engine::loop_start()..crate::engine::loop_end() {
             push_one(slot_of(pass, ip), ip, &mut cur, &mut blocks, msg, &pinned);
         }
         bank = (blocks[prelude_blocks.len() + 1], cur);
     }
-    for ip in LOOP_END..N_PHYS {
+    for ip in crate::engine::loop_end()..crate::engine::n_phys() {
         push_one(ip, ip, &mut cur, &mut blocks, None, &[]);
     }
 
@@ -1774,7 +1774,7 @@ fn run_offloaded_body(
 
             let active = read_active_experts(be, b_len, expert_hist.as_deref_mut().map(|h| &mut h[ex.ip]));
             stats.unique_experts_read += active.len() as u64;
-            stats.total_expert_slots += NEXP as u64;
+            stats.total_expert_slots += crate::engine::nexp() as u64;
 
             let t_w = Instant::now();
             let (bytes, io_dur) = loader.load_sparse_experts(ex.ip, 0, &active);
@@ -1806,8 +1806,8 @@ fn run_offloaded_body(
             stats.ssd_wait_time += t_w.elapsed();
             stats.ssd_io_time += io_dur;
             stats.ssd_bytes += bytes;
-            stats.unique_experts_read += NEXP as u64;
-            stats.total_expert_slots += NEXP as u64;
+            stats.unique_experts_read += crate::engine::nexp() as u64;
+            stats.total_expert_slots += crate::engine::nexp() as u64;
 
             // Submit layer k's Post-MoE immediately (reading stg[cur_buf]) so GPU stays 100% fed!
             let cb_moe = eng.gpu.cmd();
@@ -1981,7 +1981,7 @@ impl HotExpertCache {
             }
         }
         let max_hot = if per_expert_sum > 0 { max_cache_bytes / per_expert_sum } else { 0 };
-        let hot_per_layer = requested_hot_per_layer.min(NEXP).min(max_hot);
+        let hot_per_layer = requested_hot_per_layer.min(crate::engine::nexp()).min(max_hot);
 
         let total_bytes = hot_per_layer * per_expert_sum;
         let mut data = vec![0u8; total_bytes];
@@ -1996,7 +1996,7 @@ impl HotExpertCache {
                 continue;
             }
             let sp = loader.layer_spec(ip);
-            let mut order: Vec<(usize, u64)> = (0..NEXP).map(|e| (e, hist[ip][e])).collect();
+            let mut order: Vec<(usize, u64)> = (0..crate::engine::nexp()).map(|e| (e, hist[ip][e])).collect();
             order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
             total_picks += order.iter().map(|&(_, c)| c).sum::<u64>();
@@ -2152,7 +2152,7 @@ pub fn step_hot_cold_tokens(
         hc.hot_hits += hot_hits.len() as u64;
         hc.cold_misses += cold_misses.len() as u64;
         hc.step.unique_experts_read += cold_misses.len() as u64;
-        hc.step.total_expert_slots += NEXP as u64;
+        hc.step.total_expert_slots += crate::engine::nexp() as u64;
 
         // Overlap async SSD pread of cold misses with RAM memcpy of hot hits (disjoint expert offsets in stg[0]!)
         let t_w = Instant::now();
@@ -2260,9 +2260,9 @@ fn build_synthetic_prefix(eng: &Engine, pre_len: usize) -> PrefixCache {
     let pre_swa_p0 = pre_len - pre_swa_n;
     let pre_swa_cap = (pre_swa_n + 64).div_ceil(64) * 64;
     let pre_full_cap = (pre_len + 64).div_ceil(64) * 64;
-    let pre_swa_bytes = N_SWA * 2 * NKV * pre_swa_cap * HD * eng.kvb;
+    let pre_swa_bytes = crate::engine::n_swa() * 2 * NKV * pre_swa_cap * HD * eng.kvb;
     let pre_full_bytes = N_FULL * 2 * NKV * pre_full_cap * HD * eng.kvb;
-    let pre_cs_bytes = CS_SEQ_ELEMS * 4;
+    let pre_cs_bytes = crate::engine::cs_seq_elems() * 4;
 
     let pre_swa = eng.gpu.buffer(pre_swa_bytes);
     let pre_full = eng.gpu.buffer(pre_full_bytes);
@@ -2310,7 +2310,7 @@ fn build_synthetic_prefix(eng: &Engine, pre_len: usize) -> PrefixCache {
             }
         }
     };
-    fill(&pre_swa, N_SWA, pre_swa_n, pre_swa_cap);
+    fill(&pre_swa, crate::engine::n_swa(), pre_swa_n, pre_swa_cap);
     fill(&pre_full, N_FULL, pre_len, pre_full_cap);
 
     PrefixCache {
@@ -2378,11 +2378,11 @@ pub fn run_macro_batch_bench(
     // Prefix cache size (shared across all B_macro sequences!)
     let pre_cap = (prefix_len + 64).div_ceil(64) * 64;
     let prefix_bytes =
-        (N_SWA + N_FULL) * 2 * NKV * pre_cap * HD * eng.kvb + CS_SEQ_ELEMS * 4;
+        (crate::engine::n_swa() + N_FULL) * 2 * NKV * pre_cap * HD * eng.kvb + crate::engine::cs_seq_elems() * 4;
 
     // Per-sequence KV (1 SWA page + 1 Full page = 32 suffix tokens) + CS slot bytes
     let kv_per_seq = PagedKvPool::swa_page_bytes(eng.kvb) + PagedKvPool::full_page_bytes(eng.kvb);
-    let cs_per_seq = CS_SEQ_ELEMS * 4;
+    let cs_per_seq = crate::engine::cs_seq_elems() * 4;
     let per_seq_bytes = kv_per_seq + cs_per_seq;
 
     // Reserve headroom for micro-batch activation arena (~85 MiB for B_micro=256) + macro_states + prefix + meta
@@ -2493,7 +2493,7 @@ pub fn run_macro_batch_bench(
         let mut step_io = Duration::ZERO;
         let mut step_wait = Duration::ZERO;
         let mut step_bytes = 0u64;
-        let mut all_cbs: Vec<CmdBuf> = Vec::with_capacity(N_SLOT + 2);
+        let mut all_cbs: Vec<CmdBuf> = Vec::with_capacity(crate::engine::n_slot() + 2);
 
         // Kick off async prefetch of FIRST offloaded layer immediately while GPU runs embeddings!
         if let Some(first_ip) = first_off {
@@ -2918,7 +2918,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
             let overlap = if io_ms > 1e-6 { ((io_ms - wait_ms) / io_ms).clamp(0.0, 1.0) * 100.0 } else { 0.0 };
             let agg_tps = b as f64 / (wall_ms * 1e-3);
             let per_tps = 1e3 / wall_ms;
-            let avg_exp = if sum_tot > 0 { (sum_uniq as f64 / sum_tot as f64) * NEXP as f64 } else { 0.0 };
+            let avg_exp = if sum_tot > 0 { (sum_uniq as f64 / sum_tot as f64) * crate::engine::nexp() as f64 } else { 0.0 };
 
             println!(
                 "  B={b:3} [{:>6}] | wall {:7.1} ms ({:6.1} tok/s, {:5.2}/seq) | GPU {:6.1} ms | SSD {:6.0} MiB ({:4.2} GiB/s, wait {:6.1} ms, ovlp {:3.0}%, exp {:5.1}/128) | {}",
@@ -3087,7 +3087,7 @@ pub fn run_bench_offload(eng: &Engine, policy: &str, max_mem_gb: Option<f64>) {
             pol.count(),
         );
         // Pick largest b_micro in [256, 128, 64] that comfortably fits inside working_budget
-        let per_seq_est = PagedKvPool::swa_page_bytes(eng.kvb) + PagedKvPool::full_page_bytes(eng.kvb) + CS_SEQ_ELEMS * 4;
+        let per_seq_est = PagedKvPool::swa_page_bytes(eng.kvb) + PagedKvPool::full_page_bytes(eng.kvb) + crate::engine::cs_seq_elems() * 4;
         let b_micro = if working_budget >= 256 * per_seq_est + (400usize << 20) {
             256usize
         } else if working_budget >= 128 * per_seq_est + (256usize << 20) {

@@ -91,7 +91,7 @@ pub fn run_kv_probe(
     let r0 = n.saturating_sub(EXT);
     let full_slots = collect_full_slots(eng);
     let n_full = full_slots.len();
-    let n_swa = N_SLOT - n_full;
+    let n_swa = crate::engine::n_slot() - n_full;
     assert!(n >= 16, "prompt too short ({n} tokens)");
 
     let full_256k_mib = (n_full as f64) * (CTX_256K as f64) * (2 * NKV * HD * 2) as f64 / 1048576.0;
@@ -325,42 +325,42 @@ struct FullSlotInfo {
 }
 
 fn slot_to_phys_pass(slot: usize) -> (usize, usize) {
-    if slot < N_PHYS {
+    if slot < crate::engine::n_phys() {
         (slot, 0)
     } else {
-        let loop_len = LOOP_END - LOOP_START;
-        let rel = slot - N_PHYS;
+        let loop_len = crate::engine::loop_end() - crate::engine::loop_start();
+        let rel = slot - crate::engine::n_phys();
         let pass = 1 + rel / loop_len;
-        let phys = LOOP_START + rel % loop_len;
+        let phys = crate::engine::loop_start() + rel % loop_len;
         (phys, pass)
     }
 }
 
 fn exec_to_phys_pass(exec: usize) -> (usize, usize, usize) {
-    let loop_len = LOOP_END - LOOP_START;
-    let loop_total = N_PASS * loop_len;
-    if exec < LOOP_START {
+    let loop_len = crate::engine::loop_end() - crate::engine::loop_start();
+    let loop_total = crate::engine::n_pass() * loop_len;
+    if exec < crate::engine::loop_start() {
         (exec, 0, exec)
-    } else if exec < LOOP_START + loop_total {
-        let rel = exec - LOOP_START;
+    } else if exec < crate::engine::loop_start() + loop_total {
+        let rel = exec - crate::engine::loop_start();
         let pass = rel / loop_len;
-        let phys = LOOP_START + rel % loop_len;
+        let phys = crate::engine::loop_start() + rel % loop_len;
         (phys, pass, slot_of(pass, phys))
     } else {
-        let phys = LOOP_END + (exec - LOOP_START - loop_total);
+        let phys = crate::engine::loop_end() + (exec - crate::engine::loop_start() - loop_total);
         (phys, 0, phys)
     }
 }
 
 fn collect_full_slots(eng: &Engine) -> Vec<FullSlotInfo> {
     let mut out = Vec::new();
-    for slot in 0..N_SLOT {
+    for slot in 0..crate::engine::n_slot() {
         let (is_swa, kind_idx) = eng.slot_kind[slot];
         if !is_swa {
             let (phys, pass) = slot_to_phys_pass(slot);
-            let tag = if phys < LOOP_START {
+            let tag = if phys < crate::engine::loop_start() {
                 "pre".to_string()
-            } else if phys >= LOOP_END {
+            } else if phys >= crate::engine::loop_end() {
                 "coda".to_string()
             } else {
                 format!("p{pass}")
@@ -1645,7 +1645,7 @@ fn probe_heads(
         "  {:>6} {:>5} {:>10} | {:>9} {:>8} {:>5} | {:>9} {:>9} {:>6}",
         "keep%", "heads", "collapsed", "256K full", "256K tot", "compr", "mean KL", "worst KL", "agree"
     );
-    let swa_mib = ((N_SLOT - n_full) * EXT * 2 * NKV * HD * 2) as f64 / 1048576.0;
+    let swa_mib = ((crate::engine::n_slot() - n_full) * EXT * 2 * NKV * HD * 2) as f64 / 1048576.0;
     let base_full_mib = (n_full * CTX_256K * 2 * NKV * HD * 2) as f64 / 1048576.0;
 
     for &frac in &[1.0f64, 0.75, 0.50, 0.375, 0.25, 0.125] {
@@ -1940,7 +1940,7 @@ fn apply_swa_outer_quant(
     if start_pos >= end_pos {
         return;
     }
-    let swa_slots: Vec<usize> = (0..N_SLOT).filter(|&s| eng.slot_kind[s].0).collect();
+    let swa_slots: Vec<usize> = (0..crate::engine::n_slot()).filter(|&s| eng.slot_kind[s].0).collect();
     let cap = eng.swa_cap.get();
     let kv_buf = eng.kv_swa.borrow();
     let base_ptr = kv_buf.contents().as_ptr() as usize;
@@ -2012,7 +2012,7 @@ fn probe_rotquant(
     let d = ref_toks.len();
     let r0 = n.saturating_sub(EXT);
     let n_full = full_slots.len();
-    let n_swa = N_SLOT - n_full;
+    let n_swa = crate::engine::n_slot() - n_full;
     let lm = LmTables::new();
 
     println!("\n--------------------------------------------------------------------------------");
@@ -3752,9 +3752,9 @@ fn probe_crosspass(full_slots: &[FullSlotInfo], bak: &KvFullBackup, n: usize, lu
     );
 
     for &phys in &phys_layers {
-        let mut passes = [usize::MAX; N_PASS];
+        let mut passes = vec![usize::MAX; crate::engine::n_pass()];
         for s in full_slots.iter().filter(|s| s.phys == phys) {
-            if s.pass < N_PASS {
+            if s.pass < crate::engine::n_pass() {
                 passes[s.pass] = s.fi;
             }
         }
@@ -3955,7 +3955,7 @@ fn probe_zipf(
     }
     let n_toks = all_routes.len();
     println!(
-        "  Collected routing traces: {n_pf} prompt tokens ({pf_r_sec:.2}s) + {} decode tokens = {n_toks} tokens x {N_SLOT} slots",
+        "  Collected routing traces: {n_pf} prompt tokens ({pf_r_sec:.2}s) + {} decode tokens = {n_toks} tokens x {} slots", crate::engine::n_slot(),
         ref_routes.len()
     );
 
@@ -3973,7 +3973,7 @@ fn probe_zipf(
             let (phys, pass, _slot) = exec_to_phys_pass(exec);
             let mut m = 0u128;
             for &e in exps {
-                let ei = (e as usize).min(NEXP - 1);
+                let ei = (e as usize).min(crate::engine::nexp() - 1);
                 hist_phys[phys][ei] += 1;
                 hist_pass[phys][pass][ei] += 1;
                 if is_dec {
@@ -4023,7 +4023,7 @@ fn probe_zipf(
         tot as f64 / n_mc as f64
     };
 
-    println!("\n[5A] Per-Physical-Layer Expert Skew & Simulated Random-Batch Working Set (out of {NEXP} experts):");
+    println!("\n[5A] Per-Physical-Layer Expert Skew & Simulated Random-Batch Working Set (out of {} experts):", crate::engine::nexp());
     println!(
         "  {:>6} {:>4} | {:>5} {:>5} {:>5} | {:>5} {:>5} {:>5} {:>5} | {:>4} {:>5} {:>5} {:>5} {:>5} {:>5} | {:>6}",
         "layer", "loop", "H(b)", "2^H", "Zipf", "T16%", "T32%", "T64%", "T96%", "B=1", "B=8", "B=32", "B=64", "B=128", "B=256", "p0-2J"
@@ -4034,8 +4034,8 @@ fn probe_zipf(
     let mut sum_b_single = [0.0f64; 6];
     let mut sum_b_union = [0.0f64; 6];
 
-    for phys in 0..N_PHYS {
-        let is_loop = (LOOP_START..LOOP_END).contains(&phys);
+    for phys in 0..crate::engine::n_phys() {
+        let is_loop = (crate::engine::loop_start()..crate::engine::loop_end()).contains(&phys);
         let h = &hist_phys[phys];
         let tot: u64 = h.iter().sum();
         let mut sorted: Vec<u64> = h.to_vec();
@@ -4082,14 +4082,14 @@ fn probe_zipf(
             } else {
                 b_single[bi]
             };
-            sum_b_single[bi] += b_single[bi] / N_PHYS as f64;
-            sum_b_union[bi] += b_union[bi] / N_PHYS as f64;
+            sum_b_single[bi] += b_single[bi] / crate::engine::n_phys() as f64;
+            sum_b_union[bi] += b_union[bi] / crate::engine::n_phys() as f64;
         }
 
         // Cross-pass Jaccard overlap of top-32 experts for looped layers (pass 0 vs pass 2)
         let jacc_str = if is_loop {
             let top32 = |counts: &[u64; NEXP]| -> u128 {
-                let mut ord: Vec<usize> = (0..NEXP).collect();
+                let mut ord: Vec<usize> = (0..crate::engine::nexp()).collect();
                 ord.sort_by(|&a, &b| counts[b].cmp(&counts[a]));
                 let mut m = 0u128;
                 for &e in ord.iter().take(32) {
@@ -4105,11 +4105,11 @@ fn probe_zipf(
             "  -  ".to_string()
         };
 
-        sum_ent += ent / N_PHYS as f64;
-        sum_cov[0] += c16 / N_PHYS as f64;
-        sum_cov[1] += c32 / N_PHYS as f64;
-        sum_cov[2] += c64 / N_PHYS as f64;
-        sum_cov[3] += c96 / N_PHYS as f64;
+        sum_ent += ent / crate::engine::n_phys() as f64;
+        sum_cov[0] += c16 / crate::engine::n_phys() as f64;
+        sum_cov[1] += c32 / crate::engine::n_phys() as f64;
+        sum_cov[2] += c64 / crate::engine::n_phys() as f64;
+        sum_cov[3] += c96 / crate::engine::n_phys() as f64;
 
         println!(
             "  blk.{phys:02} {:>4} | {:5.2} {:5.1} {:5.2} | {:4.1}% {:4.1}% {:4.1}% {:4.1}% | {:4.1} {:5.1} {:5.1} {:5.1} {:5.1} {:5.1} | {:>6}",
@@ -4160,7 +4160,7 @@ fn probe_zipf(
     // 5B. Decode-only vs Prompt+Decode skew summary + contiguous-window locality comparison
     let mut dec_ent_sum = 0.0f64;
     let mut dec_t32_sum = 0.0f64;
-    for phys in 0..N_PHYS {
+    for phys in 0..crate::engine::n_phys() {
         let h = &hist_dec[phys];
         let tot: u64 = h.iter().sum();
         if tot == 0 {
@@ -4175,8 +4175,8 @@ fn probe_zipf(
                 ent -= p * p.log2();
             }
         }
-        dec_ent_sum += ent / N_PHYS as f64;
-        dec_t32_sum += s.iter().take(32).sum::<u64>() as f64 / tot as f64 * 100.0 / N_PHYS as f64;
+        dec_ent_sum += ent / crate::engine::n_phys() as f64;
+        dec_t32_sum += s.iter().take(32).sum::<u64>() as f64 / tot as f64 * 100.0 / crate::engine::n_phys() as f64;
     }
 
     // Contiguous window B=8, 32, 64 (single-sequence temporal locality vs independent batch)
@@ -4186,7 +4186,7 @@ fn probe_zipf(
         }
         let mut tot = 0.0f64;
         let wins = n_toks - b + 1;
-        for phys in 0..N_PHYS {
+        for phys in 0..crate::engine::n_phys() {
             let mut ltot = 0u64;
             for w in 0..wins {
                 let mut u = 0u128;
@@ -4197,7 +4197,7 @@ fn probe_zipf(
             }
             tot += ltot as f64 / wins as f64;
         }
-        tot / N_PHYS as f64
+        tot / crate::engine::n_phys() as f64
     };
     println!(
         "\n[5B] Decode-only ({} tok) mean entropy: {:.2} bits (2^H={:.1}, Top-32={:.1}%)",
