@@ -318,6 +318,7 @@ fn t_xpool(t: &T) -> Result<String, String> {
 /// Run every test. Returns (name, result).
 pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     let t = T { gpu };
+    #[allow(unused_mut)]
     let mut tests: Vec<(&'static str, fn(&T) -> Result<String, String>)> = vec![
         ("thread coordinates", t_ids), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
         ("fp16", t_half), ("simdgroup matrices", t_sgm), ("tensor matmul (simdgroup)", t_mm_sg), ("tensor matmul (threadgroup)", t_mm_tg),

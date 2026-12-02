@@ -147,13 +147,15 @@ No GPU was available in the environment where the port was written. The tests th
 | `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 11 of 11 pass |
 | Real model through the CUDA driver code (mock driver, real NVRTC), weight image, 3 GiB budget | parity; 1,200 faults; logits bit-identical to the emulator run |
 | HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
+| `cargo check --target aarch64-apple-darwin` (the Metal build, Rust side) | compiles |
 
 The mock driver (`tools/mock_cuda`) is a stand-in for `libcuda` / `libamdhip64` that runs each launch
 in the emulator. With it the code in `cudalike.rs` runs end to end without a GPU: library loading,
 run-time compilation with the vendor compiler, the kernel cache, staging, the launch log, indirect
 dispatch, fault repair and replay.
 
-Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. What
+Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. The
+changed Metal sources (the `INK_XW` macro, the new `selftest.metal`) were not compiled on a Mac. What
 the mock cannot show is how the real drivers behave (managed memory, asynchronous execution, memory
 limits). Start with `inkling gpu-selftest` on new hardware.
 
