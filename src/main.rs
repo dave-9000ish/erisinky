@@ -36,6 +36,7 @@ commands:
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
+  gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -1112,6 +1113,7 @@ fn main() {
     match cmd.as_str() {
         "check" => check(&o),
         "check-tokens" => check_tokens(&o),
+        "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
         #[cfg(not(target_os = "macos"))]
         "dump-kernels" => {
             // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR

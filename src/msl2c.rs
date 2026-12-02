@@ -180,8 +180,9 @@ fn split_items(t: &[Tok]) -> Vec<(usize, usize)> {
     items
 }
 
-const APPLE_ONLY: &[&str] = &["mpp", "tensor", "tensor_inline", "tensor_handle", "dextents", "get_destination_cooperative_tensor",
-    "MetalPerformancePrimitives", "execution_simdgroup", "metal_tensor"];
+/// Identifiers of APIs that have no counterpart in the runtime layer: an item that uses one is dropped, with every
+/// item that depends on it. (Metal 4 tensors are NOT here: `ink_rt.h` implements them.)
+const APPLE_ONLY: &[&str] = &["texture2d", "texture3d", "sampler", "raytracing", "intersector", "visible_function_table"];
 
 /// the name an item defines (function, kernel, struct, typedef or macro), if any
 fn item_name(t: &[Tok]) -> Option<String> {
@@ -265,10 +266,28 @@ fn rewrite_common(t: &[Tok]) -> Vec<Tok> {
                     continue;
                 }
                 "constant" => { out.push(Tok { k: K::Ident, s: "const".into(), pp: x.pp }); i += 1; continue; }
+                "matmul2d_descriptor" => {
+                    // `matmul2d<mpp::tensor_ops::matmul2d_descriptor(M, N, K, tl, tr, rp, mode), exec>` -> `matmul2d<M, N, K, tl, tr, rp, mode, exec>`
+                    // (a class-type template argument needs C++20; the runtime layer takes the fields as arguments)
+                    if let Some(po) = next_sig(t, i + 1).filter(|&j| is(&t[j], "(")) {
+                        if let Some(pc) = match_close(t, po) {
+                            // drop the `mpp::tensor_ops::` qualifier already emitted
+                            while let Some(last) = out.last() {
+                                if last.k == K::Ws || is(last, ":") || (last.k == K::Ident && (last.s == "mpp" || last.s == "tensor_ops")) { out.pop(); } else { break; }
+                            }
+                            let inner = rewrite_common(&t[po + 1..pc]);
+                            out.extend(inner);
+                            i = pc + 1;
+                            continue;
+                        }
+                    }
+                }
                 "char" => { out.push(Tok { k: K::Ident, s: "schar".into(), pp: x.pp }); i += 1; continue; }
                 "threadgroup" => {
                     // declaration (`threadgroup float x[4];`) or pointer qualifier (`threadgroup float * p`)
-                    let mut decl = paren <= 0;      // inside parentheses: a parameter or a cast
+                    // a declaration starts a statement; after `<`, `,` or `(` the word qualifies a type
+                    let stmt_start = match out.iter().rev().find(|y| sig(y)) { None => true, Some(y) => y.pp || is(y, ";") || is(y, "{") || is(y, "}") };
+                    let mut decl = paren <= 0 && stmt_start;      // inside parentheses: a parameter or a cast
                     let mut j = if decl { i + 1 } else { t.len() };
                     let mut ang = 0i32;
                     while j < t.len() {
@@ -620,8 +639,15 @@ mod tests {
     }
 
     #[test]
+    fn matmul_descriptor_becomes_template_arguments() {
+        let src = "inline void f() { mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm; }\n";
+        let o = translate(src).unwrap();
+        assert!(o.contains("mpp::tensor_ops::matmul2d<16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate, execution_simdgroup> mm;"), "{o}");
+    }
+
+    #[test]
     fn apple_only_items_are_dropped_with_dependents() {
-        let src = "typedef mpp::tensor_ops::matmul2d<1> Op;\ninline float keep(float x) { return x; }\nkernel void k_t(device float * A [[buffer(2)]]) { Op o; }\nkernel void k_ok(device float * A [[buffer(2)]]) { A[0] = keep(1); }\n";
+        let src = "typedef texture2d<float> Op;\ninline float keep(float x) { return x; }\nkernel void k_t(device float * A [[buffer(2)]]) { Op o; }\nkernel void k_ok(device float * A [[buffer(2)]]) { A[0] = keep(1); }\n";
         let o = translate(src).unwrap();
         assert!(!o.contains("INK_KERNEL(k_t)"), "{o}");
         assert!(o.contains("INK_KERNEL(k_ok)"), "{o}");

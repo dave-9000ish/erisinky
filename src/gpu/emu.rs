@@ -19,7 +19,7 @@ impl EmuDrv {
     pub fn ctx_addr(&self) -> u64 { self.ctx.as_ptr() as u64 }
     pub fn ctx(&self) -> &[u32; 4096] { &self.ctx }
     pub fn alloc(&self, len: usize) -> (u64, *mut u8) {
-        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE, -1, 0) };
         assert!(p != libc::MAP_FAILED, "emulator: cannot allocate {len} bytes");
         (p as u64, p as *mut u8)
     }

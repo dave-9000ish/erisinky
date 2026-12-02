@@ -788,8 +788,8 @@ impl Engine {
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
-        // prefill batch: 4096 tokens on Apple Silicon. The portable GEMM path keeps f32 intermediates (about 0.4 MiB per
-        // token), so a GPU with its own memory starts with 1024.
+        // prefill batch: 4096 tokens on Apple Silicon; a GPU with its own memory starts with 1024 (the batch arena is
+        // about 0.2 MiB per token, and that memory would otherwise hold experts)
         let chunk_default = if gpu.unified() { 4096 } else { 1024 };
         let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(chunk_default).min(max_ctx);
         // ---- weights: one zero-copy buffer over the file (Apple Silicon, emulator), or the weight image with the
@@ -811,7 +811,8 @@ impl Engine {
                 // memory the engine needs besides the weights at the full context: K/V cache, prefill arena, conv state, staging
                 let n_swa_slots = (0..N_SLOT).filter(|&s| swa_pat[if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) }]).count();
                 let kv = n_swa_slots * 2 * NKV * max_ctx.min(EXT) * HD * kvb + (N_SLOT - n_swa_slots) * 2 * NKV * max_ctx * HD * kvb;
-                let arena = BArena::new(ar.total, chunk.div_ceil(64) * 64, false, kvb).end as usize * 4;
+                let lean = std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err();
+                let arena = BArena::new(ar.total, chunk.div_ceil(64) * 64, lean, kvb).end as usize * 4;
                 let other = pb.data.len() + N_SLOT * NCH * 3 * 4 + (max_ctx + 8) * 4 + (96 << 20);
                 let reserve = kv + arena + other;
                 let all = plan.all_units_bytes();
@@ -878,9 +879,10 @@ impl Engine {
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk,
-            // Metal 4 tensor kernels (Apple neural accelerators) exist only on macOS; other backends use the portable GEMM kernels
-            tensor: cfg!(target_os = "macos") && std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: cfg!(target_os = "macos") && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            // (the Metal 4 tensor kernels run on Apple's neural accelerators; on CUDA / ROCm the runtime layer implements
+            // the tensor operations, see gpu/rt/ink_rt.h)
+            tensor: std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),

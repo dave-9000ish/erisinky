@@ -503,4 +503,136 @@ template <class T> INK_FN void simdgroup_store(const ink_sgm<float> & m, T * p, 
     }
 }
 
+// ------------------------------------------------------------------------------------------
+// Metal 4 tensors (MetalPerformancePrimitives matmul2d). On Apple GPUs these run on the neural
+// accelerators; here each thread computes its own elements of the result with plain dot products.
+//
+// A 2-D tensor is a view of memory: element (i0, i1) is p[i0 * s0 + i1 * s1]. `dextents(n0, n1)`:
+// n0 is the inner (contiguous) extent. An inline tensor has s0 = 1, s1 = n0.
+//
+// matmul2d<M, N, K, transposeLeft, transposeRight, reducedPrecision, mode, execution>:
+//   C(m, n) (+)= sum_k L(m, k) * R(k, n)
+//   left  tensor: extents (K, M); with transposeLeft  (M, K)
+//   right tensor: extents (N, K); with transposeRight (K, N)
+//   result:       extents (N, M)  -> index [0] = n, index [1] = m
+// (The translator turns `matmul2d<matmul2d_descriptor(M, N, K, ...), E>` into this argument list.)
+//
+// The result is a "cooperative tensor": its N * M elements are spread over the P threads of the
+// execution scope (a simdgroup: 32; `execution_simdgroups<S>`: 32 * S). Element i of thread p:
+//   g = p * capacity + i,  m = g / N,  n = g % N                    (capacity = N * M / P)
+// so a thread holds runs of consecutive n of one m ("quads" in the kernels). One shape has the
+// layout the engine verifies at load (Engine::layout_ok): N = 64 with capacity 32 keeps rows r and
+// r + 32 of one token in the same thread (elements i and i + 16).
+// ------------------------------------------------------------------------------------------
+template <class I, int R> struct dextents {
+    I e[R];
+    INK_FN dextents(I a, I b) { e[0] = a; e[1] = b; }
+};
+template <class T, int N> struct array {
+    T v[N];
+    INK_FN T & operator[](int i) { return v[i]; }
+    INK_FN const T & operator[](int i) const { return v[i]; }
+};
+struct tensor_inline {};
+struct tensor_handle {};
+template <class T, class E = dextents<int32_t, 2>, class Kind = tensor_inline> struct tensor {
+    T * p; int n0, n1, s0, s1;
+    INK_FN tensor(T * ptr, const dextents<int32_t, 2> & ex) : p(ptr), n0(ex.e[0]), n1(ex.e[1]), s0(1), s1(ex.e[0]) {}
+    INK_FN tensor(T * ptr, const dextents<int32_t, 2> & ex, const array<int, 2> & st) : p(ptr), n0(ex.e[0]), n1(ex.e[1]), s0(st.v[0]), s1(st.v[1]) {}
+    INK_FN tensor(T * ptr, int a, int b, int c, int d) : p(ptr), n0(a), n1(b), s0(c), s1(d) {}
+    /// the tensor that starts at element (o0, o1)
+    INK_FN tensor slice(int o0, int o1) const { return tensor(p + (long long) o0 * s0 + (long long) o1 * s1, n0 - o0, n1 - o1, s0, s1); }
+    INK_FN T & at(int i0, int i1) const { return p[(long long) i0 * s0 + (long long) i1 * s1]; }
+};
+template <class T> tensor(T *, dextents<int32_t, 2>) -> tensor<T, dextents<int32_t, 2>, tensor_inline>;
+template <class T> tensor(T *, dextents<int32_t, 2>, array<int, 2>) -> tensor<T, dextents<int32_t, 2>, tensor_inline>;
+
+struct execution_thread { enum { threads = 1 }; };
+struct execution_simdgroup { enum { threads = 32 }; };
+template <int S> struct execution_simdgroups { enum { threads = 32 * S }; };
+
+/// result of a matmul2d over P threads: N (inner) x M (outer) elements of type V
+template <class V, int M, int N, int P> struct ink_coop {
+    enum { CAP = (N * M + P - 1) / P };
+    V v[CAP];
+    INK_FN uint me() const { return P == 32 ? (threadIdx.x & 31u) : threadIdx.x; }
+    INK_FN int get_capacity() const { return CAP; }
+    /// (n, m) of element i of this thread
+    INK_FN array<int, 2> get_multidimensional_index(int i) const {
+        const uint p = me();
+        array<int, 2> r;
+        if (N == 64 && CAP == 32) { r.v[1] = (int) (p / 2u); r.v[0] = (i / 16) * 32 + (int) (p % 2u) * 16 + (i % 16); }
+        else { const uint g = p * (uint) CAP + (uint) i; r.v[1] = (int) (g / (uint) N); r.v[0] = (int) (g % (uint) N); }
+        return r;
+    }
+    INK_FN bool is_valid_element(int i) const { const uint p = me(); return p < (uint) P && (p * (uint) CAP + (uint) i) < (uint) (N * M); }
+    INK_FN V & operator[](int i) { return v[i]; }
+    INK_FN const V & operator[](int i) const { return v[i]; }
+    /// write this thread's elements that lie inside the destination
+    template <class T, class E, class Kd> INK_FN void store(const tensor<T, E, Kd> & d) const {
+        for (int i = 0; i < CAP; i++) {
+            if (!is_valid_element(i)) continue;
+            const array<int, 2> ix = get_multidimensional_index(i);
+            if (ix.v[0] < d.n0 && ix.v[1] < d.n1) d.at(ix.v[0], ix.v[1]) = T(v[i]);
+        }
+    }
+    template <class T, class E, class Kd> INK_FN void load(const tensor<T, E, Kd> & d) {
+        for (int i = 0; i < CAP; i++) {
+            if (!is_valid_element(i)) continue;
+            const array<int, 2> ix = get_multidimensional_index(i);
+            v[i] = (ix.v[0] < d.n0 && ix.v[1] < d.n1) ? V(d.at(ix.v[0], ix.v[1])) : V(0);
+        }
+    }
+};
+
+namespace mpp { namespace tensor_ops {
+struct matmul2d_descriptor { enum mode { multiply = 0, multiply_accumulate = 1 }; };
+template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> struct matmul2d {
+    template <class L, class R, class V> INK_FN ink_coop<V, M, N, EX::threads> get_destination_cooperative_tensor() const {
+        ink_coop<V, M, N, EX::threads> c;
+        for (int i = 0; i < (int) ink_coop<V, M, N, EX::threads>::CAP; i++) c.v[i] = V(0);
+        return c;
+    }
+    template <class TA, class EA, class KA, class TB, class EB, class KB, class V>
+    INK_FN void run(const tensor<TA, EA, KA> & l, const tensor<TB, EB, KB> & r, ink_coop<V, M, N, EX::threads> & c) const {
+        // extents that exist: tokens / rows past the end of a tensor are not read
+        const int lm = TL ? l.n0 : l.n1, lk = TL ? l.n1 : l.n0;
+        const int rn = TR ? r.n1 : r.n0, rk = TR ? r.n0 : r.n1;
+        int kk = K;
+        if (lk < kk) kk = lk;
+        if (rk < kk) kk = rk;
+        float row[K];
+        int have = -1;
+        for (int i = 0; i < (int) ink_coop<V, M, N, EX::threads>::CAP; i++) {
+            if (!c.is_valid_element(i)) continue;
+            const array<int, 2> ix = c.get_multidimensional_index(i);
+            const int n = ix.v[0], m = ix.v[1];
+            if (m >= lm || n >= rn) { if (MODE == 0) c.v[i] = V(0); continue; }
+            if (m != have) {
+                // one row of the left operand serves every element this thread has for it
+                if (TL) for (int k = 0; k < kk; k++) row[k] = (float) l.at(m, k);
+                else    for (int k = 0; k < kk; k++) row[k] = (float) l.at(k, m);
+                have = m;
+            }
+            float s = 0.0f;
+            if (TR) for (int k = 0; k < kk; k++) s += row[k] * (float) r.at(k, n);
+            else    for (int k = 0; k < kk; k++) s += row[k] * (float) r.at(n, k);
+            c.v[i] = MODE == 0 ? V(s) : V((float) c.v[i] + s);
+        }
+    }
+    /// destination in memory: every thread of the execution scope writes its share
+    template <class TA, class EA, class KA, class TB, class EB, class KB, class TC, class EC, class KC>
+    INK_FN void run(const tensor<TA, EA, KA> & l, const tensor<TB, EB, KB> & r, const tensor<TC, EC, KC> & d) const {
+        ink_coop<float, M, N, EX::threads> c;
+        if (MODE == 0) { for (int i = 0; i < (int) ink_coop<float, M, N, EX::threads>::CAP; i++) c.v[i] = 0.0f; } else c.load(d);
+        run(l, r, c);
+        c.store(d);
+    }
+};
+} }
+namespace metal {
+template <bool C, class A, class B> struct conditional { typedef A type; };
+template <class A, class B> struct conditional<false, A, B> { typedef B type; };
+}
+
 #endif // INK_RT_H

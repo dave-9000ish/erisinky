@@ -369,6 +369,7 @@ kernel void k_moe_down_lora(
 ) {
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
+    INK_XGUARD(W, base, A + a.sel_off, TOPK);        // this kernel shifts the conv state: all or nothing
     float acc[DN_NR] = {0, 0};
     for (int s = 0; s < 9; s++) {
         const int f = lane + 32 * s, k = f / 36, b = f % 36;

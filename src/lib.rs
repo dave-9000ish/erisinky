@@ -21,6 +21,7 @@ pub mod multistream;
 pub mod offload;
 pub mod persona;
 pub mod sampler;
+pub mod selftest;
 pub mod session;
 pub mod spec;
 pub mod dspark;

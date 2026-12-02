@@ -1,0 +1,177 @@
+# CUDA and ROCm port
+
+The engine was written for Metal 4 on Apple Silicon. This document describes the port to NVIDIA
+GPUs (CUDA) and AMD GPUs (ROCm / HIP) on Linux: how to build and run it, how it handles cards
+with 12 GB to 16 GB of memory, how it works, and what was tested.
+
+## Quick start
+
+```sh
+cargo build --release                       # no GPU SDK is needed to build
+
+./target/release/inkling gpu-selftest       # 10 backend checks, no model file needed
+./target/release/inkling check-tokens       # argmax parity with llama.cpp (ref/haiku.tokens)
+./target/release/inkling run --slow -p "Write a haiku about the sea."
+```
+
+Run-time requirements:
+
+| GPU | Libraries the binary loads at run time |
+|---|---|
+| NVIDIA | `libcuda.so.1` (the driver) and `libnvrtc.so` (CUDA toolkit, or `pip install nvidia-cuda-nvrtc-cu12`) |
+| AMD | `libamdhip64.so` and hiprtc (ROCm 5.7 or later; ROCm 7.2 was used for the compile checks) |
+
+The binary chooses CUDA first, then HIP. Set `INK_BACKEND=cuda`, `hip` or `emu` to force one.
+The first run compiles the kernels (about 2 minutes) and stores the result in
+`~/.cache/inkling/kernels/`.
+
+Options and environment variables:
+
+| Name | Meaning |
+|---|---|
+| `--vram GB` (or `INK_VRAM=GB`) | GPU memory the engine may use. Default: the free memory of the device |
+| `-c N` | Context length. The K/V cache for the full context is reserved before the expert pool is sized |
+| `INK_CHUNK=N` | Prefill batch in tokens (default 1024 on CUDA / ROCm, 4096 on Apple Silicon) |
+| `INK_DEVICE=N` | GPU ordinal |
+| `INK_NVRTC=path`, `INK_HIP=path` | Explicit path of the run-time compiler / HIP runtime library |
+| `INK_KERNEL_FLAGS="..."` | Extra flags for the kernel compiler |
+| `INK_NO_KERNEL_CACHE=1` | Compile the kernels on every start |
+| `INK_XPOOL_LOG=1` | Print one line per expert-pool fault |
+
+## Cards with 12 GB to 16 GB
+
+`Inkling-2-Mini-Q4_K_M.gguf` is 16.3 GiB. On Apple Silicon the file is one zero-copy buffer. A
+discrete GPU cannot do that, and a 12 GB or 16 GB card cannot hold the file at all.
+
+The model is a mixture of experts: 24 layers with 128 experts each, and one token uses 8 experts
+per layer. The experts are 94% of the file:
+
+| Part | Size |
+|---|---:|
+| Dense weights (embedding, attention, output head) | 1.08 GiB |
+| Experts, layers 0-5 and 18-23 (`gate/up` Q4_K + `down` Q8_0), 5.5 MiB per expert | 8.3 GiB |
+| Experts, layers 6-17 (`gate/up` Q4_K + `down` Q5_0), 4.6 MiB per expert | 6.9 GiB |
+
+So the port keeps the dense weights on the GPU and keeps the experts in a **pool with a byte
+budget**:
+
+- pool budget = `--vram` minus the dense weights minus the K/V cache and prefill arena for the
+  full context;
+- an expert is loaded from the memory-mapped file when a kernel first needs it;
+- when the pool is full, the expert that was not used for the longest time is replaced (a clock
+  policy; the kernels set a use bit per expert);
+- the result is exact. In the emulator a run with 9% of the experts in the pool (1,205 faults,
+  3,764 evictions) produced logits that are bit-identical to a run with all weights resident.
+
+Pool sizes for a given budget with the default context (`-c 16384`) and prefill batch (1024 tokens);
+the K/V cache, prefill arena and staging take 1.23 GiB:
+
+| Card | Budget (`--vram`) | Expert pool | Share of the 3,072 experts |
+|---|---:|---:|---:|
+| 24 GB | 23.5 GiB | 15.2 GiB | 100% |
+| 16 GB | 15.2 GiB | 12.9 GiB | 86% |
+| 12 GB | 11.5 GiB | 9.2 GiB | 61% |
+| 8 GB | 7.5 GiB | 5.2 GiB | 35% |
+
+The engine prints the actual numbers when it loads. With a smaller pool more tokens wait for an
+expert load (about 5 MiB from the page cache per expert). A larger context or prefill batch leaves
+less for the pool; `-c` and `INK_CHUNK` are the knobs. The host needs enough free memory for the
+operating system to keep the model file in the page cache (16 GiB or more is best).
+
+## How it works
+
+### One kernel source for three compilers
+
+The Metal kernels (`src/*.metal`, 26,000 lines) stay the single source. Nothing is rewritten by hand.
+
+1. `src/msl2c.rs` translates Metal Shading Language to plain C++ when a kernel library is loaded:
+   - a kernel signature with `[[buffer(N)]]` and thread-position attributes becomes a function
+     that takes one pointer to a "bind block" (the Metal buffer table);
+   - address-space qualifiers are removed; `threadgroup` declarations become shared memory;
+   - `template [[host_name(..)]] kernel void k<..>(..);` becomes a wrapper kernel;
+   - `matmul2d<matmul2d_descriptor(..), E>` becomes a template argument list.
+2. `src/gpu/rt/ink_rt.h` supplies the Metal standard library for the target: vector types, fp16,
+   32-lane simdgroup reductions and shuffles, barriers, atomics, 8x8 simdgroup matrices and the
+   Metal 4 tensor `matmul2d` operations. A simdgroup is always 32 consecutive threads, on NVIDIA
+   (warp = 32) and on AMD (shuffles limited to 32-lane halves of a 64-lane wavefront).
+3. The result is compiled by NVRTC (CUDA), by hiprtc (ROCm), or by the host C++ compiler for the
+   CPU emulator.
+
+### Backend (`src/gpu/`)
+
+`src/gpu/mod.rs` has the same API as `src/metal.rs`, so the engine code is the same on all
+platforms (`crate::metal` is the Metal backend on macOS and this backend elsewhere).
+
+- `cudalike.rs`: one driver for CUDA and HIP. It loads the vendor libraries with `dlopen`, so one
+  binary runs on both and the build needs no SDK. A command buffer becomes a list of launches on
+  one stream; the bind blocks and `setBytes` data go to the device in one copy per commit.
+- Buffers from `Gpu::buffer` are CPU and GPU visible (managed memory), like Metal shared buffers.
+  `Gpu::buffer_dev` gives device memory (the weight image uses it); `Gpu::read` / `Gpu::write`
+  copy explicitly.
+- `emu.rs` + `rt/ink_emu.cpp` (cargo feature `emu`): the same translated kernels run on the CPU
+  with the GPU execution model (grid, blocks, 32-thread simdgroups as fibers, shared memory,
+  barriers, shuffles). It reports shuffles that read a lane that is not at the same shuffle,
+  which is undefined on a real GPU. It is slow (about 0.2 tokens per second) and exists for tests.
+
+### Expert pool faults (`src/gpu/xpool.rs`)
+
+Kernels take every expert address through the macro `INK_XW` (the identity on Metal).
+
+1. A kernel that needs an expert that is not in the pool writes the expert id to a small record
+   list and sets a fault flag to its launch number.
+2. Every kernel checks the flag when it starts and returns at once if it is set. So device state
+   stays as it was before the kernel that faulted.
+3. When the host next waits for the queue it sees the flag, loads the missing experts, clears the
+   flag and runs the launches again from the one that faulted.
+
+Kernels that update state in place (the decode `down` kernels shift the conv state) check all
+their experts before they change anything (`INK_XGUARD`). The other expert kernels only write
+outputs, so they can run again safely.
+
+## Tests
+
+No GPU was available in the environment where the port was written. The tests that ran:
+
+| Test | Result |
+|---|---|
+| `gpu-selftest` in the emulator | 10 of 10 pass |
+| Decode, `check-tokens --ref ref/haiku` (emulator, real `Q4_K_M` weights) | argmax parity with llama.cpp 39/39 |
+| Prefill of 40 tokens + decode (`INK_PF=40`), portable GEMM kernels | parity 21/21 |
+| Prefill of 40 tokens + decode, tensor kernels (the default path) | parity 21/21 |
+| 3 GiB budget (9% of the experts resident), decode | parity, logits bit-identical to the full run |
+| Shuffles with missing lanes in all emulator runs | 0 |
+| All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
+| All kernels compile with ROCm 7.2.4 clang for gfx1030, gfx1100, gfx1201 | 360 + 60 kernels |
+
+Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. The
+driver code in `cudalike.rs` (library loading, memory, launches, fault replay) ran only through
+its emulator counterpart. Start with `inkling gpu-selftest` on new hardware.
+
+How to repeat the tests:
+
+```sh
+# emulator (needs a C++17 compiler)
+cargo build --release --features emu
+INK_BACKEND=emu ./target/release/inkling gpu-selftest
+INK_BACKEND=emu ./target/release/inkling check-tokens --ref ref/haiku
+INK_BACKEND=emu INK_PF=40 ./target/release/inkling check-tokens --ref ref/haiku
+INK_BACKEND=emu INK_WIMAGE=1 INK_VRAM=3 INK_CHUNK=256 ./target/release/inkling check-tokens -c 4096 -n 26
+
+# kernel compile checks without a GPU
+./target/release/inkling dump-kernels -p kernels-out
+python3 tools/nvrtc_check.py kernels-out/*.cuda.cu
+ROCM_PATH=/opt/rocm tools/hip_check.sh kernels-out/*.hip.cpp
+```
+
+## Limits
+
+- Linux only (the engine uses `mmap` and POSIX file calls).
+- Performance is not tuned. The tensor operations are plain dot products per thread; NVIDIA
+  tensor cores and AMD matrix instructions are not used.
+- `--kv-disk` and the sparse 256K engine keep data out of the page cache with `F_NOCACHE` on
+  macOS. Linux has no equivalent switch, so those files stay in the page cache.
+- The weight-space tools (`ws_edit.rs`) use Apple Accelerate on macOS and plain Rust routines
+  elsewhere (`src/linalg.rs`): correct, slower.
+- Some development tools compile small inline kernel sources (`lazytest`, the MacroPack
+  offloader). They work on CUDA / ROCm but not in the emulator, which only runs the libraries
+  that `build.rs` compiled.

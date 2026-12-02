@@ -26,5 +26,6 @@ pub fn dspark_src() -> &'static str { include_str!("dspark.metal") }
 
 /// Libraries that `build.rs` compiles for the emulator: (name, source).
 pub fn emu_libs() -> Vec<(&'static str, String)> {
-    vec![("main", main_src(false)), ("main_kv8", main_src(true)), ("dspark", dspark_src().to_string())]
+    vec![("main", main_src(false)), ("main_kv8", main_src(true)), ("dspark", dspark_src().to_string()),
+         ("selftest", include_str!("selftest.metal").to_string())]
 }
