@@ -84,7 +84,7 @@ cargo build --release --manifest-path ../inkling-ikv/Cargo.toml
 
 ```sh
 cargo build --release                        # no GPU SDK needed to build
-./target/release/inkling gpu-selftest        # 10 backend checks, no model file needed: run this first
+./target/release/inkling gpu-selftest        # 11 backend checks, no model file needed: run this first
 ./target/release/inkling check-tokens        # argmax parity with llama.cpp on ref/haiku.tokens
 ./target/release/inkling run --slow -p "Explain NoPE" --vram 12
 ```

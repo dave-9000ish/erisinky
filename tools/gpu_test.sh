@@ -26,6 +26,8 @@ for v in ${VRAM:-0}; do
   INK_PF=40 $BIN check-tokens --ref ref/haiku $opt -q || fail=1
   step "long prompt parity (ref/long: 2,379 tokens prefilled, 24 decoded) $opt"
   INK_PF=2379 $BIN check-tokens --ref ref/long -c 4096 $opt -q || fail=1
+  step "speculative verify path against decode (batches of 8) $opt"
+  INK_VT=8 $BIN check-verify-tokens --ref ref/haiku -n 32 $opt -q || fail=1
   step "benchmark, exact path $opt"
   $BIN bench -f ref/long_prompt.txt -n 64 --slow $opt || fail=1
 done

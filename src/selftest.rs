@@ -32,6 +32,14 @@ pub fn f16_round(x: f32) -> f32 {
     } else if he == 31 { hs | 0x7f80_0000 | (hm << 13) } else { hs | ((he + 112) << 23) | (hm << 13) };
     f32::from_bits(f)
 }
+/// f16 bits -> f32
+pub fn f16_to_f32(h: u16) -> f32 {
+    let h = h as u32;
+    let (hs, he, hm) = ((h & 0x8000) << 16, (h >> 10) & 31, h & 0x3ff);
+    f32::from_bits(if he == 0 {
+        if hm == 0 { hs } else { let mut k = 0; let mut mm = hm; while mm & 0x400 == 0 { mm <<= 1; k += 1; } hs | ((113 - k) << 23) | ((mm & 0x3ff) << 13) }
+    } else if he == 31 { hs | 0x7f80_0000 | (hm << 13) } else { hs | ((he + 112) << 23) | (hm << 13) })
+}
 fn f16_bits(x: f32) -> u16 {
     // exact for the small integers and eighths the tests use
     let y = f16_round(x);
@@ -113,6 +121,19 @@ fn t_tg(t: &T) -> Result<String, String> {
         if v[tg * n + i] != want { return Err(format!("threadgroup {tg} thread {i}: got {}, want {want}", v[tg * n + i])); }
     } }
     Ok("3 barriers".into())
+}
+
+fn t_sgsync(t: &T) -> Result<String, String> {
+    let n = 64usize;
+    let o = t.zeros(n * 4);
+    t.run("st_sgsync", &[(&o, 0)], None, (1, 1, 1), n);
+    let v: Vec<f32> = t.rd(&o, n);
+    for i in 0..n {
+        let (sg, lane) = (i / 32, i % 32);
+        let want: f32 = (0..3).map(|r| (((lane + 5 + r) % 32) * 2 + sg + r * 100) as f32).sum();
+        if v[i] != want { return Err(format!("simdgroup {sg} lane {lane}: got {}, want {want}", v[i])); }
+    }
+    Ok("stage and read inside one simdgroup".into())
 }
 
 fn t_atomic(t: &T) -> Result<String, String> {
@@ -298,7 +319,7 @@ fn t_xpool(t: &T) -> Result<String, String> {
 pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     let t = T { gpu };
     let mut tests: Vec<(&'static str, fn(&T) -> Result<String, String>)> = vec![
-        ("thread coordinates", t_ids), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("atomics", t_atomic),
+        ("thread coordinates", t_ids), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
         ("fp16", t_half), ("simdgroup matrices", t_sgm), ("tensor matmul (simdgroup)", t_mm_sg), ("tensor matmul (threadgroup)", t_mm_tg),
         ("indirect dispatch", t_indirect),
     ];

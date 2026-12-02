@@ -2862,6 +2862,22 @@ impl Engine {
         e.buf(&self.ctr, 0, 7);
     }
 
+    /// dev: named intermediates of the batch arena for token 0 after a prefill / verify pass (f32 values; fp16
+    /// regions converted). For comparisons between the decode and the batched paths.
+    pub fn dbg_batch(&self) -> Vec<(&'static str, Vec<f32>)> {
+        let b = self.ba.get();
+        let base = self.act.borrow().contents().as_ptr() as *const f32;
+        let f = |off: u32, n: usize| -> Vec<f32> { unsafe { std::slice::from_raw_parts(base.add(off as usize), n) }.to_vec() };
+        let h = |off: u32, n: usize| -> Vec<f32> {
+            let p = unsafe { base.add(off as usize) } as *const u16;
+            (0..n).map(|i| crate::selftest::f16_to_f32(unsafe { *p.add(i) })).collect()
+        };
+        vec![("xh0", h(b.xh[0], E)), ("q(h)", h(b.q, NH * HD)), ("gate(h)", h(b.gate, NH * HD)), ("k", f(b.k, NKV * HD)), ("v", f(b.v, NKV * HD)),
+             ("rel", f(b.rel, NH * NREL)), ("sink", f(b.sink, NH)), ("qp(h)", h(b.qp, NH * HD)), ("rp", f(b.rp, NH * NREL)),
+             ("agh(h)", h(b.agh, NH * HD)), ("wo_y", f(b.wo_y, E)), ("fh(h)", h(b.fh, E)), ("rlog", f(b.rlog, NEXP)), ("sel", f(b.sel, 16)),
+             ("acth(h)", h(b.acth, TOPK * FF)), ("ffn_y", f(b.ffn_y, E)), ("vec0", f(b.vec(0), E)), ("vec1", f(b.vec(1), E)), ("vec2", f(b.vec(2), E))]
+    }
+
     /// One-line summary of the expert pool (empty on Apple Silicon and when the file is one buffer).
     pub fn xpool_report(&self) -> String {
         #[cfg(not(target_os = "macos"))]

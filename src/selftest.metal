@@ -52,6 +52,21 @@ kernel void st_tg(device float * O [[buffer(0)]], constant StArgs & a [[buffer(5
     O[tg * a.n + tid] = sh[(tid + a.n - 1) % a.n];
 }
 
+// 3b. simdgroup barrier: the 32 threads of one simdgroup stage values and read each other's after the barrier, with
+//     no threadgroup barrier (the small-batch verify kernels stage their weight tiles this way)
+kernel void st_sgsync(device float * O [[buffer(0)]], ushort tid [[thread_index_in_threadgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sh[64];
+    float acc = 0.0f;
+    for (uint r = 0; r < 3; r++) {
+        sh[sg * 32 + lane] = (float) (lane * 2 + sg + r * 100);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        acc += sh[sg * 32 + (lane + 5 + r) % 32];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    O[tid] = acc;
+}
+
 // 4. device atomics: all threads of the grid add, and the last threadgroup to finish writes the total
 kernel void st_atomic(device atomic_uint * C [[buffer(0)]], device uint * O [[buffer(1)]], constant StArgs & a [[buffer(5)]],
                       uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort tid [[thread_index_in_threadgroup]]) {

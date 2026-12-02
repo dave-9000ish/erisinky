@@ -9,7 +9,7 @@ with 12 GB to 16 GB of memory, how it works, and what was tested.
 ```sh
 cargo build --release                       # no GPU SDK is needed to build
 
-./target/release/inkling gpu-selftest       # 10 backend checks, no model file needed
+./target/release/inkling gpu-selftest       # 11 backend checks, no model file needed
 ./target/release/inkling check-tokens       # argmax parity with llama.cpp (ref/haiku.tokens)
 ./target/release/inkling run --slow -p "Write a haiku about the sea."
 ```
@@ -134,16 +134,17 @@ No GPU was available in the environment where the port was written. The tests th
 
 | Test | Result |
 |---|---|
-| `gpu-selftest` in the emulator | 10 of 10 pass |
+| `gpu-selftest` in the emulator | 11 of 11 pass |
 | Decode, `check-tokens --ref ref/haiku` (emulator, real `Q4_K_M` weights) | argmax parity with llama.cpp 39/39 |
 | Prefill of 40 tokens + decode (`INK_PF=40`), portable GEMM kernels | parity 21/21 |
 | Prefill of 40 tokens + decode, tensor kernels (the default path) | parity 21/21 |
+| Speculative verify path against decode (`check-verify-tokens`, batches of 1, 4 and 8) | argmax 16/16; batch sizes 1 and 8 give the same values |
 | 3 GiB budget (9% of the experts resident), decode | parity, logits bit-identical to the full run |
 | Shuffles with missing lanes in all emulator runs | 0 |
 | All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
 | All kernels compile with ROCm 7.2.4 clang for gfx1030, gfx1100, gfx1201 | 360 + 60 kernels |
-| `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 10 of 10 pass |
-| `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 10 of 10 pass |
+| `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 11 of 11 pass |
+| `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 11 of 11 pass |
 | Real model through the CUDA driver code (mock driver, real NVRTC), weight image, 3 GiB budget | parity; 1,200 faults; logits bit-identical to the emulator run |
 | HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
 
@@ -164,6 +165,7 @@ cargo build --release --features emu
 INK_BACKEND=emu ./target/release/inkling gpu-selftest
 INK_BACKEND=emu ./target/release/inkling check-tokens --ref ref/haiku
 INK_BACKEND=emu INK_PF=40 ./target/release/inkling check-tokens --ref ref/haiku
+INK_BACKEND=emu INK_VT=8 ./target/release/inkling check-verify-tokens --ref ref/haiku -n 16
 INK_BACKEND=emu INK_WIMAGE=1 INK_VRAM=3 INK_CHUNK=256 ./target/release/inkling check-tokens -c 4096 -n 26
 
 # kernel compile checks without a GPU

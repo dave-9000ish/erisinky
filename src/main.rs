@@ -36,6 +36,7 @@ commands:
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
+  check-verify-tokens  the speculative verify path against single-token decode on a token file (-n N; INK_VT=1..8 batch)
   gpu-selftest      check the GPU backend with small kernels (no model file needed; run it first on new hardware)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
@@ -862,6 +863,88 @@ fn check_tokens(o: &Opts) {
     if agree != total { std::process::exit(1); }
 }
 
+/// Parity of the speculative verify path with single-token decode, from a `.tokens` file alone: decode the first
+/// `-n` tokens step by step, then run the same tokens through `verify_tokens_dense` in batches of `INK_VT` (1..8,
+/// default 1) with a commit after each batch, and compare the argmax of every position.
+fn check_verify_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let n = toks.len().min(if o.n_set { o.n } else { 16 });
+    let vt: usize = std::env::var("INK_VT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    let top1 = |lg: &[f32]| lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+    if let Ok(v) = std::env::var("INK_VDBG") {
+        // dev: layer 0 of token 0 only, decode vs verify (INK_VDBG=verify) or vs a 1-token prefill (INK_VDBG=prefill)
+        let st = |name: &str, x: &[f32]| {
+            let ma = x.iter().map(|v| v.abs() as f64).sum::<f64>() / x.len() as f64;
+            println!("  {name:10} n={:5} mean|x|={ma:10.5} first {:?}", x.len(), &x[..x.len().min(5)]);
+        };
+        eng.reset();
+        eng.set_tokens(0, &toks[..1]);
+        eng.stop.set(1);
+        let cb = eng.gpu.cmd(); eng.encode_step(&cb, 0, false, false); cb.commit(); cb.waitUntilCompleted();
+        eng.stop.set(usize::MAX);
+        let ar = eng.ar;
+        println!("decode, layer 0:");
+        for (nm, off, cnt) in [("x0", 0u32, engine::E), ("inp0", ar.inp[0], engine::E), ("q", ar.q, 3072), ("k", ar.k, 1024), ("v", ar.v, 1024), ("rel", ar.rel, 384),
+                               ("sink", ar.sink, 24), ("attn_g", ar.attn_g, 3072), ("fin", ar.fin, engine::E), ("rlog", ar.rlog, 128), ("sel", ar.sel, 16), ("act", ar.act, 8 * 1152)] {
+            st(nm, &eng.arena(off, cnt));
+        }
+        st("ffn_inp", &eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E));
+        st("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
+        eng.reset();
+        if v == "prefill" {
+            eng.prepare(1, 64);
+            eng.set_tokens(0, &toks[..1]);
+            eng.stop.set(1);
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, 1, false, false); cb.commit(); cb.waitUntilCompleted();
+            eng.stop.set(usize::MAX);
+        } else {
+            eng.skip_visit_mask.set(!1u64);
+            let _ = eng.verify_tokens_dense(0, &toks[..1], false);
+            eng.skip_visit_mask.set(0);
+        }
+        println!("{v}, layer 0:");
+        for (nm, x) in eng.dbg_batch() { st(nm, &x); }
+        return;
+    }
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let mut want = Vec::new();
+    for pos in 0..n {
+        let cb = eng.gpu.cmd();
+        eng.encode_step(&cb, pos, true, false);
+        cb.commit();
+        cb.waitUntilCompleted();
+        want.push(top1(eng.logits()));
+    }
+    eng.reset();
+    let (mut agree, mut worst) = (0usize, 0f32);
+    let mut pos = 0;
+    while pos < n {
+        let t = vt.min(n - pos);
+        let (tk, _) = eng.verify_tokens_dense(pos, &toks[pos..pos + t], false);
+        eng.commit_verify_dense(pos, t);
+        for i in 0..t {
+            let (id, v) = (tk[i].ids[0] as usize, tk[i].vals[0]);
+            let ok = id == want[pos + i].0;
+            if ok { agree += 1; }
+            worst = worst.max((v - want[pos + i].1).abs());
+            if !ok || !o.quiet { println!("pos {:4} decode argmax {:6} ({:.4}) verify argmax {id:6} ({v:.4}) {}", pos + i, want[pos + i].0, want[pos + i].1, if ok { "OK" } else { "XX" }); }
+        }
+        pos += t;
+    }
+    println!("verify (batches of {vt}) vs decode: argmax agreement {agree}/{n}, largest top-1 logit difference {worst:.5}");
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != n { std::process::exit(1); }
+}
+
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
@@ -1113,6 +1196,7 @@ fn main() {
     match cmd.as_str() {
         "check" => check(&o),
         "check-tokens" => check_tokens(&o),
+        "check-verify-tokens" => check_verify_tokens(&o),
         "gpu-selftest" => { if !inkling::selftest::main() { std::process::exit(1); } }
         #[cfg(not(target_os = "macos"))]
         "dump-kernels" => {

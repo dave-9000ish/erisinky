@@ -336,6 +336,8 @@ INK_FN int   ink_shfl_up(int v, int d)   { const int l = INK_LANE; return ink_sh
 INK_FN uint  ink_shfl_up(uint v, int d)  { const int l = INK_LANE; return ink_shfl_any(v, l >= d ? l - d : l); }
 INK_FN void __syncthreads() { ink_emu_sync(); }
 INK_FN void __threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+// all lanes of the simdgroup meet here (a rendezvous without data)
+INK_FN void ink_sg_sync() { (void) ink_emu_shfl(0ull, INK_LANE); }
 INK_FN uint atomicAdd(uint * p, uint v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
 INK_FN uint atomicOr(uint * p, uint v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
 INK_FN uint atomicAnd(uint * p, uint v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
@@ -357,6 +359,8 @@ INK_FN int   ink_shfl_up(int v, int d)   { return __shfl_up(v, (unsigned) d, 32)
 INK_FN uint  ink_shfl_up(uint v, int d)  { return (uint) __shfl_up((int) v, (unsigned) d, 32); }
 INK_FN uint ink_aload(const uint * p) { return *(const volatile uint *) p; }
 INK_FN void ink_astore(uint * p, uint v) { *(volatile uint *) p = v; }
+// wave-level barrier: the lanes of a wavefront run in step; this keeps the compiler from moving memory accesses across it
+INK_FN void ink_sg_sync() { __builtin_amdgcn_wave_barrier(); }
 #else
 #define INK_FULL 0xffffffffu
 INK_FN float ink_shfl(float v, int src) { return __shfl_sync(INK_FULL, v, src & 31, 32); }
@@ -370,6 +374,7 @@ INK_FN int   ink_shfl_up(int v, int d)   { return __shfl_up_sync(INK_FULL, v, (u
 INK_FN uint  ink_shfl_up(uint v, int d)  { return __shfl_up_sync(INK_FULL, v, (unsigned) d, 32); }
 INK_FN uint ink_aload(const uint * p) { return *(const volatile uint *) p; }
 INK_FN void ink_astore(uint * p, uint v) { *(volatile uint *) p = v; }
+INK_FN void ink_sg_sync() { __syncwarp(); }
 #endif
 
 #define INK_SIMD(T) \
@@ -391,7 +396,9 @@ INK_FN bool simd_all(bool b) { return simd_min((int) b) != 0; }
 
 namespace mem_flags { enum ink_mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 }; }
 INK_FN void threadgroup_barrier(int flags) { if (flags & mem_flags::mem_device) __threadfence(); __syncthreads(); }
-INK_FN void simdgroup_barrier(int flags) { if (flags & mem_flags::mem_device) __threadfence(); }
+// Metal: the threads of one simdgroup meet, and memory they wrote before is visible after. Kernels use it between
+// staging data in threadgroup memory and reading it when the threadgroup is one simdgroup.
+INK_FN void simdgroup_barrier(int flags) { if (flags & mem_flags::mem_device) __threadfence(); ink_sg_sync(); }
 
 // ------------------------------------------------------------------------------------------
 // atomics
