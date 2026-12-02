@@ -18,7 +18,7 @@ use crate::spec::{
     verify_tree_topk_with_policy, AcceptPolicy, DraftProposal, DualSamDrafter, TopKLogits,
     TreeDraftProposal, TreeSpec,
 };
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -478,7 +478,7 @@ impl DSpark {
     /// Extended loader allowing `fold_q8 = true` (keeps folded Markov projection at Q8_32 while backbone uses Q4_32).
     pub fn load_with_opts(eng: &Engine, path: &str, max_ctx: usize, use_q8: bool, fold_q8: bool) -> Result<Self, String> {
         let t0 = Instant::now();
-        let psos = eng.gpu.compile_lib(include_str!("dspark.metal"), DSPARK_KERNELS);
+        let psos = eng.gpu.compile_lib(crate::klibs::dspark_src(), DSPARK_KERNELS);
         let use_q4 = use_q8;
         let use_fold_q4 = use_q4 && !fold_q8;
         let mut st = SafeTensorsFile::open(path)?;

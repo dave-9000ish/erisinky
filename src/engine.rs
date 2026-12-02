@@ -2,7 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use crate::metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
 
@@ -763,7 +763,7 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("verify.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let src = crate::klibs::main_src(kv8);
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -799,7 +799,7 @@ impl Engine {
             let path = std::env::temp_dir().join(format!("inkling-kv-{}.bin", std::process::id()));
             let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("create the K/V file");
             // uncached I/O: the point of the file is that its contents are NOT in memory
-            unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_NOCACHE, 1); }
+            crate::platform::set_nocache(std::os::fd::AsRawFd::as_raw_fd(&file));
             let _ = std::fs::remove_file(&path);       // it lives as long as the process
             Some(Tier { file, on: Cell::new(false), lo: Default::default(), cold: Default::default(), filed: Default::default(), next: Cell::new(0),
                         min_n: std::env::var("INK_TIER_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(512),
@@ -817,8 +817,10 @@ impl Engine {
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
             swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), verify_buf: RefCell::new(None), dn_q4: RefCell::new(None), verify_moe: std::cell::Cell::new(VerifyMoeOpt::exact()), loopcd: std::cell::Cell::new(crate::loopcd::LoopCdCfg::off()), loopcd_buf: RefCell::new(None), ws_bridge: RefCell::new(None), ws_harvest: RefCell::new(None), think_steer: RefCell::new(None), think_steer_l17: RefCell::new(None), think_steer_l17_all_pass: std::cell::Cell::new(false), think_steer_scales: std::cell::Cell::new([0.0; 8]), think_steer_cfg: std::cell::Cell::new(ThinkSteerCfg::default()), pb_orig: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
-            ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
-            hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
+            ar, kv8, kvb, ba: Default::default(), chunk,
+            // Metal 4 tensor kernels (Apple neural accelerators) exist only on macOS; other backends use the portable GEMM kernels
+            tensor: cfg!(target_os = "macos") && std::env::var("INK_NO_TENSOR").is_err(),
+            hgemm: cfg!(target_os = "macos") && std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), n_pass_override: std::cell::Cell::new(N_PASS),
@@ -2643,11 +2645,10 @@ impl Engine {
 
     /// dev: probe GPU memory limits and small/medium-batch MoE kernel efficiency (GB/s & TFLOPs)
     pub fn kbench_batch_probe(&self) {
-        use objc2_metal::MTLDevice;
         println!("GPU: {} | maxWorkingSet: {:.2} GiB | maxBufferLength: {:.2} GiB",
-                 self.gpu.dev.name(),
-                 self.gpu.dev.recommendedMaxWorkingSetSize() as f64 / (1u64 << 30) as f64,
-                 self.gpu.dev.maxBufferLength() as f64 / (1u64 << 30) as f64);
+                 self.gpu.device_name(),
+                 self.gpu.working_set() as f64 / (1u64 << 30) as f64,
+                 self.gpu.max_buffer_len() as f64 / (1u64 << 30) as f64);
         self.ensure_batch(512);
         let b = self.ba.get();
         let h = self.act.borrow().contents().as_ptr() as *mut u16;

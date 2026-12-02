@@ -5,7 +5,7 @@ use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_US
 use inkling::sampler::Sampler;
 use inkling::session::{Renderer, Session};
 use inkling::tokenizer::Tokenizer;
-use objc2_metal::{MTLBuffer, MTLCommandBuffer};
+use inkling::metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
@@ -35,6 +35,7 @@ commands:
   bench-turbo       ablate & benchmark Turbo speculative levers (#1,#2,#3,#4,#6) with True-Model RefPPL
   check-loopcd      verify LoopCD (Off/Hidden/Logits/Adaptive + APC) GPU parity on Dense, Sparse & Verify
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  check-tokens      argmax parity with llama.cpp from a token file alone (--ref ref/haiku; INK_PF=N prefills N tokens)
   check-batch --ref P  verify batched decode (independent & shared-prefix) against single-stream & ref
 
 models (auto-downloaded on first run into ~/.inkling/models/ or $INKLING_MODELS_DIR):
@@ -789,6 +790,72 @@ fn kv_note(eng: &Engine, n: usize) -> String {
     else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
 }
 
+/// Parity check that needs only a `.tokens` file (the repository ships `ref/haiku.tokens` and `ref/long.tokens`):
+/// the file holds a prompt followed by the tokens llama.cpp generated greedily. Feed the tokens and compare this
+/// engine's argmax at every generated position with llama.cpp's choice. `INK_PF=N` prefills the first N tokens as
+/// batches (tests the prefill kernels), the rest goes through single-token decode.
+/// Prints a hash over the bits of every logit: the same build must print the same hash on every run.
+fn check_tokens(o: &Opts) {
+    let eng = Engine::load(&o.model, o.ctx);
+    let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
+    let toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+        .lines().map(|l| l.trim().parse().unwrap()).collect();
+    let tk = Tokenizer::load(&eng.g);
+    let n = toks.len().min(if o.n_set { o.n } else { usize::MAX });
+    eng.reserve(n.max(64).div_ceil(64) * 64, false);
+    // generation starts at the last "model" message marker of the prompt
+    let msg_model = tk.encode("<|message_model|>", true);
+    let start = toks.iter().rposition(|&t| msg_model.len() == 1 && t == msg_model[0]).unwrap_or(0);
+    let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(n);
+    eng.reset();
+    eng.set_tokens(0, &toks[..n]);
+    let t0 = std::time::Instant::now();
+    let (mut agree, mut total) = (0usize, 0usize);
+    let mut bits_hash = 0xcbf29ce484222325u64;
+    let mut out = Vec::new();
+    for pos in 0..n {
+        if pf > 0 && pos + 1 < pf { continue; }
+        if pf > 0 && pos + 1 == pf {
+            let mut p0 = 0;
+            while p0 < pf {
+                let t = (pf - p0).min(eng.chunk);
+                eng.prepare(pf, t);
+                let cbp = eng.gpu.cmd();
+                eng.encode_prefill(&cbp, p0, t, p0 + t == pf, false);
+                cbp.commit();
+                cbp.waitUntilCompleted();
+                p0 += t;
+            }
+        } else {
+            let cb = eng.gpu.cmd();
+            eng.encode_step(&cb, pos, true, false);
+            cb.commit();
+            cb.waitUntilCompleted();
+        }
+        let lg = eng.logits();
+        for x in lg { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
+        if pos < start || pos + 1 >= n { continue; }
+        let am = lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+        total += 1;
+        let ok = am == toks[pos + 1];
+        if ok { agree += 1; }
+        out.extend_from_slice(&tk.decode_bytes(am));
+        if !ok || !o.quiet {
+            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {}", toks[pos + 1], if ok { "OK" } else { "XX" });
+        }
+    }
+    println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
+    println!("argmax agreement with llama.cpp {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
+    println!("logit bits hash {bits_hash:016x}");
+    #[cfg(all(feature = "emu", not(target_os = "macos")))]
+    {
+        // emulator: shuffles where some lanes of the simdgroup did not take part are undefined on a real GPU
+        let (blocks, switches, divergent, inactive) = metal::emu::stats();
+        println!("emulator: {blocks} blocks, {switches} fiber switches, {divergent} shuffles with missing lanes, {inactive} reads from a missing lane");
+    }
+    if agree != total { std::process::exit(1); }
+}
+
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
@@ -1039,6 +1106,21 @@ fn main() {
     }
     match cmd.as_str() {
         "check" => check(&o),
+        "check-tokens" => check_tokens(&o),
+        #[cfg(not(target_os = "macos"))]
+        "dump-kernels" => {
+            // dev: write the translated kernel sources (what NVRTC / hiprtc compile) to a directory: -p DIR
+            let dir = if o.prompt.is_empty() { "kernels-out".to_string() } else { o.prompt.clone() };
+            std::fs::create_dir_all(&dir).expect("create the output directory");
+            for (name, msl) in inkling::klibs::emu_libs() {
+                for (v, ext) in [(metal::cudalike::Vendor::Cuda, "cuda.cu"), (metal::cudalike::Vendor::Hip, "hip.cpp")] {
+                    let src = metal::cudalike::CudaDrv::full_source(v, &msl).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let path = format!("{dir}/{name}.{ext}");
+                    std::fs::write(&path, &src).expect("write");
+                    println!("{path}: {} KiB, options {:?}", src.len() >> 10, metal::cudalike::CudaDrv::compile_options(v));
+                }
+            }
+        }
         "debug" => debug(&o),
         "prof" => prof(&o),
         "routes" => routes(&o),
@@ -1099,7 +1181,7 @@ fn main() {
             // the GPU's first touch of a page cost?
             let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_w(device uint * B [[buffer(0)]], constant uint2 & a [[buffer(1)]], uint gid [[thread_position_in_grid]]) { B[a.x + gid * a.y] += gid + 1; }\n";
             let gpu = metal::Gpu::new(src, &["k_w"]);
-            let foot = || unsafe { let mut ri: libc::rusage_info_v4 = std::mem::zeroed(); libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, &mut ri as *mut _ as *mut libc::rusage_info_t); ri.ri_phys_footprint as f64 / 1048576.0 };
+            let foot = || inkling::platform::phys_footprint() as f64 / 1048576.0;
             let len = 1usize << 30;
             let f0 = foot();
             let ptr = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0) } as *mut u8;
@@ -1115,7 +1197,7 @@ fn main() {
             let rd = |m: usize| unsafe { *(ptr.add(m << 20) as *const u32) };
             let mut last = foot();
             // pages of the mapping that physically exist (the footprint ledger does not see pages only the GPU has touched)
-            let resident = || { let mut v = vec![0i8; len / 16384]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr()); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * 16384.0 / 1048576.0 };
+            let resident = || { let mut v = vec![0i8; len / 16384]; unsafe { libc::mincore(ptr as *mut libc::c_void, len, v.as_mut_ptr() as *mut _); } v.iter().filter(|&&x| x & 1 != 0).count() as f64 * 16384.0 / 1048576.0 };
             let mut lastr = resident();
             let mut step = |what: &str, ms: f64| { let (f, r) = (foot(), resident()); println!("{what}: {ms:.2} ms, footprint {:+.2} MiB (now {f:.1}), resident in the mapping {:+.2} MiB (now {r:.1})", f - last, r - lastr); last = f; lastr = r; };
             step("GPU writes one word at 0", run(0, 1, 1));

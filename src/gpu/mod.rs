@@ -1,0 +1,437 @@
+//! Portable compute backend for every platform that has no Metal: NVIDIA CUDA, AMD ROCm (HIP),
+//! and a CPU emulator for tests. It has the same API as `metal.rs` (the macOS backend), so the
+//! engine code is the same on all platforms.
+//!
+//! How the Metal model maps:
+//!   * kernel library: the MSL source is translated by `msl2c` and compiled at run time by NVRTC
+//!     or hiprtc (`cudalike.rs`); the emulator uses kernels that `build.rs` compiled (`emu.rs`).
+//!   * `Buf`: one address that the kernels use. `buffer()` gives memory that the CPU can also read
+//!     and write through `contents()` (CUDA / HIP managed memory). `buffer_dev()` gives memory
+//!     that only the GPU can touch; use `read()` / `write()` for it.
+//!   * `Enc` / `CmdBuf`: a dispatch is recorded; `commit()` sends the recorded dispatches to the
+//!     device queue in order. Every kernel gets one pointer to a bind block that holds the Metal
+//!     buffer table (`ink_bind_t` in `rt/ink_rt.h`), so no per-kernel argument layout exists.
+//!   * `barrier()`: dispatches on one queue already run in order, so this does nothing.
+#![allow(non_snake_case)]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+pub mod cudalike;
+#[cfg(feature = "emu")]
+pub mod emu;
+
+/// The Metal protocol names that engine modules import. The methods have the Metal names and meaning.
+pub trait MTLBuffer {
+    /// CPU address of the buffer. Only `Shared` and `Wrapped` buffers have one.
+    fn contents(&self) -> NonNull<c_void>;
+    fn length(&self) -> usize;
+}
+pub trait MTLCommandBuffer {
+    /// Send the recorded dispatches to the device queue.
+    fn commit(&self);
+    fn waitUntilCompleted(&self);
+    /// seconds; `GPUEndTime() - GPUStartTime()` is the time from commit to completion
+    fn GPUStartTime(&self) -> f64;
+    fn GPUEndTime(&self) -> f64;
+}
+pub trait MTLDevice {}
+
+pub const NBUF: usize = 30;
+
+/// `ink_bind_t`: the buffer table one kernel launch sees.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Bind { pub buf: [u64; NBUF], pub seq: u64, pub ctx: u64 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BufKind {
+    /// CPU and GPU can both address it
+    Shared,
+    /// GPU only (`contents()` panics)
+    Device,
+    /// memory that the caller owns (`buffer_nocopy`)
+    Wrapped,
+}
+
+pub(crate) enum Drv {
+    #[cfg(feature = "emu")]
+    Emu(emu::EmuDrv),
+    Cuda(cudalike::CudaDrv),
+}
+
+impl Drv {
+    fn alloc(&self, len: usize, kind: BufKind) -> (u64, *mut u8) {
+        match self {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.alloc(len),
+            Drv::Cuda(d) => d.alloc(len, kind),
+        }
+    }
+    fn free(&self, dev: u64, host: *mut u8, len: usize, kind: BufKind) {
+        match self {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.free(host, len),
+            Drv::Cuda(d) => d.free(dev, host, len, kind),
+        }
+    }
+    pub(crate) fn is_emu(&self) -> bool {
+        match self {
+            #[cfg(feature = "emu")]
+            Drv::Emu(_) => true,
+            _ => false,
+        }
+    }
+}
+
+pub struct BufInner {
+    host: *mut u8,
+    dev: u64,
+    len: usize,
+    kind: BufKind,
+    sh: Arc<Shared>,
+}
+unsafe impl Send for BufInner {}
+unsafe impl Sync for BufInner {}
+pub type Buf = Arc<BufInner>;
+
+impl MTLBuffer for BufInner {
+    fn contents(&self) -> NonNull<c_void> {
+        if self.host.is_null() { panic!("contents() on a device-only buffer ({} bytes): use Gpu::read / Gpu::write", self.len); }
+        // the CPU is about to look at memory that queued kernels may still write
+        self.sh.sync();
+        NonNull::new(self.host as *mut c_void).unwrap()
+    }
+    fn length(&self) -> usize { self.len }
+}
+impl BufInner {
+    /// address the kernels use
+    pub fn dev_addr(&self) -> u64 { self.dev }
+    pub fn kind(&self) -> BufKind { self.kind }
+}
+impl Drop for BufInner {
+    fn drop(&mut self) {
+        if self.kind == BufKind::Wrapped { return; }
+        self.sh.sync();
+        self.sh.drv.free(self.dev, self.host, self.len, self.kind);
+    }
+}
+
+pub struct PsoInner { pub name: String, f: Option<u64> }
+pub type Pso = Arc<PsoInner>;
+
+/// State that buffers, command buffers and the `Gpu` share.
+pub(crate) struct Shared {
+    pub(crate) drv: Drv,
+    /// launches sent to the device that are not yet known to be complete (see `sync`)
+    pending: Mutex<Pending>,
+    epoch: std::time::Instant,
+}
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+#[derive(Default)]
+struct Pending {
+    /// staging memory (bind blocks + setBytes data) of committed command buffers, alive until the next sync
+    staged: Vec<cudalike::Staged>,
+    dirty: bool,
+}
+
+impl Shared {
+    /// Wait until every committed dispatch has run.
+    pub(crate) fn sync(&self) {
+        if let Drv::Cuda(d) = &self.drv {
+            let mut p = self.pending.lock().unwrap();
+            if !p.dirty { return; }
+            d.sync(&mut p.staged);
+            p.dirty = false;
+        }
+    }
+    fn now(&self) -> f64 { self.epoch.elapsed().as_secs_f64() }
+}
+
+#[derive(Clone)]
+enum Grid { Fixed(u32, u32, u32), Indirect(u64, *const u32) }
+
+struct Launch {
+    f: Pso,
+    bind: [u64; NBUF],
+    /// bit i set: bind[i] is an offset into the command buffer's byte blob (setBytes data)
+    rel: u32,
+    grid: Grid,
+    tg: u32,
+}
+
+#[derive(Default)]
+struct CmdState {
+    launches: Vec<Launch>,
+    /// setBytes data, 8-byte aligned storage
+    blob: Vec<u64>,
+    committed: bool,
+    t0: f64,
+    t1: f64,
+}
+
+pub struct CmdInner { sh: Arc<Shared>, st: Mutex<CmdState> }
+unsafe impl Send for CmdInner {}
+unsafe impl Sync for CmdInner {}
+pub type CmdBuf = Arc<CmdInner>;
+
+impl MTLCommandBuffer for CmdInner {
+    /// On the emulator the dispatches run here.
+    fn commit(&self) {
+        let mut st = self.st.lock().unwrap();
+        if st.committed { return; }
+        st.committed = true;
+        st.t0 = self.sh.now();
+        let launches = std::mem::take(&mut st.launches);
+        let blob = std::mem::take(&mut st.blob);
+        match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => {
+                let base = blob.as_ptr() as u64;
+                for l in &launches {
+                    let mut b = Bind { buf: l.bind, seq: 0, ctx: d.ctx_addr() };
+                    for i in 0..NBUF { if l.rel & (1 << i) != 0 { b.buf[i] = base + l.bind[i]; } }
+                    let (gx, gy, gz) = match l.grid {
+                        Grid::Fixed(x, y, z) => (x, y, z),
+                        Grid::Indirect(_, p) => unsafe { (*p, *p.add(1), *p.add(2)) },
+                    };
+                    let f = l.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", l.f.name));
+                    d.launch(f, &b, (gx, gy, gz), l.tg);
+                }
+                st.t1 = self.sh.now();
+            }
+            Drv::Cuda(d) => {
+                let mut p = self.sh.pending.lock().unwrap();
+                d.submit(&launches, &blob, &mut p.staged);
+                p.dirty = true;
+            }
+        }
+    }
+    fn waitUntilCompleted(&self) {
+        self.sh.sync();
+        let mut st = self.st.lock().unwrap();
+        if st.t1 == 0.0 { st.t1 = self.sh.now(); }
+    }
+    fn GPUStartTime(&self) -> f64 { self.st.lock().unwrap().t0 }
+    fn GPUEndTime(&self) -> f64 {
+        let st = self.st.lock().unwrap();
+        if st.t1 == 0.0 { self.sh.now() } else { st.t1 }
+    }
+}
+
+pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32 }
+impl Launch {
+    pub(crate) fn view(&self) -> LaunchView<'_> {
+        let f = self.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", self.f.name));
+        let (grid, ind) = match self.grid { Grid::Fixed(x, y, z) => (Some((x, y, z)), 0), Grid::Indirect(a, _) => (None, a) };
+        LaunchView { f, name: &self.f.name, bind: &self.bind, rel: self.rel, grid, ind, tg: self.tg }
+    }
+}
+
+pub struct Gpu {
+    pub(crate) sh: Arc<Shared>,
+    lib: u64,
+    psos: std::cell::RefCell<HashMap<String, Pso>>,
+}
+
+impl Gpu {
+    fn open() -> Arc<Shared> {
+        thread_local! { static SHARED: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) }; }
+        // one device context per process thread: every Gpu (engine, tools) shares it
+        SHARED.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(x) = s.as_ref() { return x.clone(); }
+            let want = std::env::var("INK_BACKEND").unwrap_or_default().to_ascii_lowercase();
+            let drv = Self::pick(&want);
+            let sh = Arc::new(Shared { drv, pending: Mutex::new(Pending::default()), epoch: std::time::Instant::now() });
+            *s = Some(sh.clone());
+            sh
+        })
+    }
+
+    fn pick(want: &str) -> Drv {
+        #[cfg(feature = "emu")]
+        if want == "emu" || want == "cpu" { return Drv::Emu(emu::EmuDrv::new()); }
+        if want == "emu" || want == "cpu" { panic!("INK_BACKEND={want}: this binary was built without the `emu` feature"); }
+        match cudalike::CudaDrv::open(want) {
+            Ok(d) => Drv::Cuda(d),
+            Err(e) => {
+                #[cfg(feature = "emu")]
+                if want.is_empty() {
+                    eprintln!("[inkling] no GPU backend ({e}); using the CPU emulator (slow, for tests)");
+                    return Drv::Emu(emu::EmuDrv::new());
+                }
+                panic!("no usable GPU backend: {e}\n\
+                        Need an NVIDIA GPU with the CUDA driver + NVRTC, or an AMD GPU with ROCm (HIP + hiprtc).\n\
+                        Select one with INK_BACKEND=cuda|hip (or INK_BACKEND=emu in a build with `--features emu`).");
+            }
+        }
+    }
+
+    pub fn new(src: &str, kernels: &[&str]) -> Gpu {
+        let sh = Self::open();
+        let lib = Self::load(&sh, src);
+        let g = Gpu { sh, lib, psos: Default::default() };
+        for k in kernels { g.pso(k); }
+        g
+    }
+
+    fn load(sh: &Arc<Shared>, src: &str) -> u64 {
+        match &sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.load(src),
+            Drv::Cuda(d) => d.load(src),
+        }
+    }
+
+    fn resolve(&self, lib: u64, name: &str) -> Pso {
+        let f = match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.find(lib, name),
+            Drv::Cuda(d) => d.find(lib, name),
+        };
+        Arc::new(PsoInner { name: name.to_string(), f })
+    }
+
+    /// Compile an auxiliary library on this device and return its kernels.
+    pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
+        let lib = Self::load(&self.sh, src);
+        kernels.iter().map(|&k| (k.to_string(), self.resolve(lib, k))).collect()
+    }
+
+    /// Kernel by name. A kernel that this backend does not have (Apple-only) fails when it is dispatched.
+    pub fn pso(&self, name: &str) -> Pso {
+        if let Some(p) = self.psos.borrow().get(name) { return p.clone(); }
+        let p = self.resolve(self.lib, name);
+        self.psos.borrow_mut().insert(name.to_string(), p.clone());
+        p
+    }
+
+    /// true if the main library has kernel `name`
+    pub fn has_kernel(&self, name: &str) -> bool { self.pso(name).f.is_some() }
+
+    fn make(&self, len: usize, kind: BufKind) -> Buf {
+        let len = len.max(16);
+        let (dev, host) = self.sh.drv.alloc(len, kind);
+        Arc::new(BufInner { host, dev, len, kind, sh: self.sh.clone() })
+    }
+
+    /// Zero-filled buffer that the CPU and the GPU can both address.
+    pub fn buffer(&self, len: usize) -> Buf { self.make(len, BufKind::Shared) }
+
+    /// Zero-filled buffer in GPU memory. The CPU reaches it with `read` / `write` only.
+    pub fn buffer_dev(&self, len: usize) -> Buf { self.make(len, BufKind::Device) }
+
+    pub fn buffer_with(&self, data: &[u8]) -> Buf {
+        let b = self.buffer(data.len());
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), b.host, data.len()); }
+        b
+    }
+
+    /// Metal wraps page-aligned host memory without a copy. The emulator does the same. A GPU with its own memory
+    /// cannot: there this copies `len` bytes to the device.
+    pub fn buffer_nocopy(&self, ptr: *mut u8, len: usize) -> Buf {
+        if self.sh.drv.is_emu() {
+            return Arc::new(BufInner { host: ptr, dev: ptr as u64, len, kind: BufKind::Wrapped, sh: self.sh.clone() });
+        }
+        let b = self.buffer_dev(len);
+        self.write(&b, 0, unsafe { std::slice::from_raw_parts(ptr, len) });
+        b
+    }
+
+    /// Copy from a buffer to host memory (after all committed work that may write it).
+    pub fn read(&self, b: &Buf, off: usize, dst: &mut [u8]) {
+        assert!(off + dst.len() <= b.len);
+        self.sh.sync();
+        match &self.sh.drv {
+            Drv::Cuda(d) if b.host.is_null() => d.d2h(b.dev + off as u64, dst),
+            _ => unsafe { std::ptr::copy_nonoverlapping(b.host.add(off), dst.as_mut_ptr(), dst.len()) },
+        }
+    }
+
+    /// Copy host memory into a buffer.
+    pub fn write(&self, b: &Buf, off: usize, src: &[u8]) {
+        assert!(off + src.len() <= b.len);
+        self.sh.sync();
+        match &self.sh.drv {
+            Drv::Cuda(d) if b.host.is_null() => d.h2d(b.dev + off as u64, src),
+            _ => unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), b.host.add(off), src.len()) },
+        }
+    }
+
+    pub fn cmd(&self) -> CmdBuf { Arc::new(CmdInner { sh: self.sh.clone(), st: Mutex::new(CmdState::default()) }) }
+
+    pub fn device_name(&self) -> String {
+        match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(_) => "CPU emulator".to_string(),
+            Drv::Cuda(d) => d.name(),
+        }
+    }
+    /// (total, free) bytes of GPU memory
+    pub fn device_mem(&self) -> (usize, usize) {
+        match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.mem(),
+            Drv::Cuda(d) => d.mem(),
+        }
+    }
+    pub fn max_buffer_len(&self) -> usize { self.device_mem().0 }
+    pub fn working_set(&self) -> usize { self.device_mem().0 }
+    /// CPU and GPU share one memory (Metal on Apple Silicon, and the emulator)
+    pub fn unified(&self) -> bool { self.sh.drv.is_emu() }
+    /// wait for all committed work
+    pub fn sync(&self) { self.sh.sync(); }
+    pub(crate) fn shared(&self) -> &Arc<Shared> { &self.sh }
+}
+
+struct EncState { pso: Option<Pso>, bind: [u64; NBUF], rel: u32 }
+
+pub struct Enc { cb: CmdBuf, st: std::cell::RefCell<EncState> }
+
+impl Enc {
+    pub fn new(cb: &CmdBuf) -> Enc { Enc { cb: cb.clone(), st: std::cell::RefCell::new(EncState { pso: None, bind: [0; NBUF], rel: 0 }) } }
+    #[inline] pub fn pso(&self, p: &Pso) { self.st.borrow_mut().pso = Some(p.clone()); }
+    #[inline] pub fn buf(&self, b: &Buf, off: usize, idx: usize) {
+        let mut s = self.st.borrow_mut();
+        s.bind[idx] = b.dev + off as u64;
+        s.rel &= !(1u32 << idx);
+    }
+    fn push_bytes(&self, p: *const u8, n: usize, idx: usize) {
+        let mut cs = self.cb.st.lock().unwrap();
+        let off = cs.blob.len() * 8;
+        let words = n.div_ceil(8).max(1);
+        // 16-byte aligned start (keeps any 16-byte vector member of an argument struct aligned)
+        let pad = (cs.blob.len() & 1) as usize;
+        let start = cs.blob.len() + pad;
+        cs.blob.resize(start + words + ((start + words) & 1), 0);
+        unsafe { std::ptr::copy_nonoverlapping(p, (cs.blob.as_mut_ptr() as *mut u8).add(start * 8), n); }
+        let _ = off;
+        let mut s = self.st.borrow_mut();
+        s.bind[idx] = (start * 8) as u64;
+        s.rel |= 1u32 << idx;
+    }
+    #[inline] pub fn bytes<T>(&self, v: &T, idx: usize) { self.push_bytes(v as *const T as *const u8, std::mem::size_of::<T>(), idx); }
+    #[inline] pub fn bytes_slice<T>(&self, v: &[T], idx: usize) { self.push_bytes(v.as_ptr() as *const u8, std::mem::size_of_val(v), idx); }
+    fn push(&self, grid: Grid, tg: usize) {
+        let s = self.st.borrow();
+        let f = s.pso.clone().expect("dispatch without a pipeline state");
+        assert!(tg >= 1 && tg <= 1024, "threadgroup size {tg}");
+        self.cb.st.lock().unwrap().launches.push(Launch { f, bind: s.bind, rel: s.rel, grid, tg: tg as u32 });
+    }
+    #[inline] pub fn dispatch(&self, grid: (usize, usize, usize), tg: usize) {
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 { return; }
+        self.push(Grid::Fixed(grid.0 as u32, grid.1 as u32, grid.2 as u32), tg);
+    }
+    /// grid size read from 3 uint32 at `off` bytes into `b` when the dispatch runs (an earlier kernel wrote them)
+    #[inline] pub fn dispatch_indirect(&self, b: &Buf, off: usize, tg: usize) {
+        let host = if b.host.is_null() { std::ptr::null() } else { unsafe { b.host.add(off) as *const u32 } };
+        self.push(Grid::Indirect(b.dev + off as u64, host), tg);
+    }
+    #[inline] pub fn barrier(&self) {}
+    pub fn end(self) {}
+}

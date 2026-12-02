@@ -1,0 +1,458 @@
+// ink_rt.h - runtime layer for kernels translated from Metal Shading Language by src/msl2c.rs.
+//
+// One header, three targets:
+//   INK_CUDA  NVIDIA CUDA, compiled at run time by NVRTC
+//   INK_HIP   AMD ROCm HIP, compiled at run time by hiprtc (or ahead of time by hipcc)
+//   INK_EMU   host C++, executed by the CPU emulator in ink_emu.cpp (tests, no GPU needed)
+//
+// It supplies what the MSL standard library gives the kernels: scalar and vector types, fp16,
+// math, simdgroup (32-lane) reductions and shuffles, threadgroup barriers, atomics and the
+// 8x8 simdgroup matrix helpers. A "simdgroup" is always 32 consecutive threads of a block:
+// sg = threadIdx.x / 32, lane = threadIdx.x % 32. This holds on NVIDIA (warp = 32) and on AMD
+// (wavefront = 64, shuffles restricted to 32-lane halves with the `width` argument).
+#ifndef INK_RT_H
+#define INK_RT_H
+
+#if !defined(INK_CUDA) && !defined(INK_HIP) && !defined(INK_EMU)
+#error "define one of INK_CUDA, INK_HIP, INK_EMU"
+#endif
+
+// ------------------------------------------------------------------------------------------
+// target glue
+// ------------------------------------------------------------------------------------------
+// The buffer table of one launch (Metal buffer indices 0..29), the number of the launch in the host log and the
+// context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2..] = the records.
+struct ink_bind_t { void * buf[30]; unsigned long long seq; unsigned int * ctx; };
+
+#if defined(INK_EMU)
+  #include <cmath>
+  #include <cstring>
+  #include <cstdint>
+  #define INK_FN inline
+  #define INK_DEVFN inline
+  #define __shared__ static thread_local
+  struct ink_emu_dim3 { unsigned x, y, z; };
+  struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; };
+  extern "C" {
+    extern thread_local ink_emu_tctx * ink_emu_cur;
+    void ink_emu_sync(void);
+    // publish `v` for this lane, wait for the simdgroup, return the value published by lane `src`
+    unsigned long long ink_emu_shfl(unsigned long long v, int src);
+    void ink_emu_register(unsigned long long lib, const char * name, void (*fn)(const ink_bind_t *));
+  }
+  #define threadIdx (ink_emu_cur->threadIdx)
+  #define blockIdx  (ink_emu_cur->blockIdx)
+  #define blockDim  (ink_emu_cur->blockDim)
+  #define gridDim   (ink_emu_cur->gridDim)
+#elif defined(INK_HIP)
+  #if !defined(__HIP__) || defined(INK_HIP_INCLUDE)
+    #include <hip/hip_runtime.h>
+  #endif
+  #define INK_FN __device__ inline
+  #define INK_DEVFN __device__ inline
+  #pragma clang force_cuda_host_device begin
+#else
+  #define INK_FN __device__ __forceinline__
+  #define INK_DEVFN __device__ inline
+#endif
+
+#if defined(INK_EMU)
+  #define INK_KERNEL(name) static void name
+  #define INK_REG2(lib, name) static const int ink_reg_##name = (ink_emu_register(lib, #name, &name), 0);
+  #define INK_REGISTER(name) INK_REG2(INK_LIB_ID, name)
+  #ifndef INK_NS
+  #define INK_NS ink_emu_lib
+  #endif
+#else
+  #define INK_KERNEL(name) extern "C" __global__ void name
+  #define INK_REGISTER(name)
+  #define INK_NS ink
+#endif
+// everything up to INK_RT_END (appended after the translated kernels) lives in this namespace
+namespace INK_NS {
+#if defined(INK_HIP)
+  #define INK_RT_END _Pragma("clang force_cuda_host_device end") }
+#else
+  #define INK_RT_END }
+#endif
+
+// A kernel that starts while the fault word is set returns at once (see gpu/cudalike.rs: the
+// host repairs the fault and replays the launches from the first one that saw it).
+#define INK_ENTER(b) do { if ((b)->ctx && *(const volatile unsigned int *) (b)->ctx) return; } while (0)
+
+typedef unsigned char uchar;
+typedef signed char schar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+typedef unsigned long long ulong;
+#if !defined(INK_EMU)
+typedef signed char int8_t;
+typedef unsigned char uint8_t;
+typedef short int16_t;
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef long long int64_t;
+typedef unsigned long long uint64_t;
+#endif
+
+#ifdef INFINITY
+#undef INFINITY
+#endif
+#define INFINITY ((float) (1e300 * 1e300))
+#ifndef M_PI_F
+#define M_PI_F 3.14159265358979323846f
+#endif
+
+template <class T> struct ink_id { typedef T type; };
+
+template <class T, class U> INK_FN T as_type(const U & u) { T t; memcpy(&t, &u, sizeof(T)); return t; }
+
+// ------------------------------------------------------------------------------------------
+// fp16
+// ------------------------------------------------------------------------------------------
+#if defined(INK_CUDA)
+INK_FN float ink_h2f(ushort h) { float f; asm("{ cvt.f32.f16 %0, %1;}\n" : "=f"(f) : "h"(h)); return f; }
+INK_FN ushort ink_f2h(float f) { ushort h; asm("{ cvt.rn.f16.f32 %0, %1;}\n" : "=h"(h) : "f"(f)); return h; }
+#elif defined(INK_HIP)
+INK_FN float ink_h2f(ushort h) { _Float16 x; __builtin_memcpy(&x, &h, 2); return (float) x; }
+INK_FN ushort ink_f2h(float f) { _Float16 x = (_Float16) f; ushort h; __builtin_memcpy(&h, &x, 2); return h; }
+#elif defined(__FLT16_MAX__)
+INK_FN float ink_h2f(ushort h) { _Float16 x; memcpy(&x, &h, 2); return (float) x; }
+INK_FN ushort ink_f2h(float f) { _Float16 x = (_Float16) f; ushort h; memcpy(&h, &x, 2); return h; }
+#else
+INK_FN float ink_h2f(ushort h) {
+    const uint s = (uint) (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3ffu;
+    uint u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else { int k = 0; uint mm = m; while (!(mm & 0x400u)) { mm <<= 1; k++; } u = s | ((uint) (113 - k) << 23) | ((mm & 0x3ffu) << 13); }
+    } else if (e == 31) u = s | 0x7f800000u | (m << 13);
+    else u = s | ((e + 112u) << 23) | (m << 13);
+    return as_type<float>(u);
+}
+INK_FN ushort ink_f2h(float f) {
+    const uint u = as_type<uint>(f), s = (u >> 16) & 0x8000u, a = u & 0x7fffffffu;
+    if (a >= 0x7f800000u) return (ushort) (s | 0x7c00u | (a > 0x7f800000u ? 0x200u : 0u));
+    if (a >= 0x477ff000u) return (ushort) (s | 0x7c00u);
+    if (a < 0x33000001u) return (ushort) s;
+    int e = (int) (a >> 23) - 127;
+    uint m = (a & 0x7fffffu) | 0x800000u;
+    int sh = e < -14 ? (-14 - e) + 13 : 13;
+    uint r = m >> sh, rem = m & ((1u << sh) - 1u), halfway = 1u << (sh - 1);
+    if (rem > halfway || (rem == halfway && (r & 1u))) r++;
+    if (e < -14) return (ushort) (s | r);
+    return (ushort) (s + (((uint) (e + 15) << 10) + (r - 0x400u)));
+}
+#endif
+
+struct half {
+    ushort b;
+    half() = default;
+    INK_FN half(float f) : b(ink_f2h(f)) {}
+    INK_FN operator float() const { return ink_h2f(b); }
+    INK_FN half & operator+=(float o) { *this = half(float(*this) + o); return *this; }
+    INK_FN half & operator-=(float o) { *this = half(float(*this) - o); return *this; }
+    INK_FN half & operator*=(float o) { *this = half(float(*this) * o); return *this; }
+    INK_FN half & operator/=(float o) { *this = half(float(*this) / o); return *this; }
+};
+
+// ------------------------------------------------------------------------------------------
+// vectors (natural alignment; `packed_*` are the same types. 3-vectors: 4 lanes of storage)
+// ------------------------------------------------------------------------------------------
+template <class T> struct ink_v2 {
+    T x, y;
+    ink_v2() = default;
+    INK_FN ink_v2(T s) : x(s), y(s) {}
+    INK_FN ink_v2(T a, T b) : x(a), y(b) {}
+    template <class U> INK_FN explicit ink_v2(const ink_v2<U> & o) : x(T(o.x)), y(T(o.y)) {}
+    INK_FN T & operator[](int i) { return (&x)[i]; }
+    INK_FN const T & operator[](int i) const { return (&x)[i]; }
+};
+template <class T> struct ink_v3 {
+    T x, y, z, _pad;
+    ink_v3() = default;
+    INK_FN ink_v3(T s) : x(s), y(s), z(s), _pad(s) {}
+    INK_FN ink_v3(T a, T b, T c) : x(a), y(b), z(c), _pad(c) {}
+    template <class U> INK_FN explicit ink_v3(const ink_v3<U> & o) : x(T(o.x)), y(T(o.y)), z(T(o.z)), _pad(T(o.z)) {}
+    INK_FN T & operator[](int i) { return (&x)[i]; }
+    INK_FN const T & operator[](int i) const { return (&x)[i]; }
+};
+template <class T> struct ink_p3 {
+    T x, y, z;
+    ink_p3() = default;
+    INK_FN ink_p3(T s) : x(s), y(s), z(s) {}
+    INK_FN ink_p3(T a, T b, T c) : x(a), y(b), z(c) {}
+    INK_FN ink_p3(const ink_v3<T> & o) : x(o.x), y(o.y), z(o.z) {}
+    INK_FN operator ink_v3<T>() const { return ink_v3<T>(x, y, z); }
+    INK_FN T & operator[](int i) { return (&x)[i]; }
+    INK_FN const T & operator[](int i) const { return (&x)[i]; }
+};
+template <class T> struct ink_v4 {
+    T x, y, z, w;
+    ink_v4() = default;
+    INK_FN ink_v4(T s) : x(s), y(s), z(s), w(s) {}
+    INK_FN ink_v4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {}
+    INK_FN ink_v4(const ink_v2<T> & a, const ink_v2<T> & b) : x(a.x), y(a.y), z(b.x), w(b.y) {}
+    template <class U> INK_FN explicit ink_v4(const ink_v4<U> & o) : x(T(o.x)), y(T(o.y)), z(T(o.z)), w(T(o.w)) {}
+    INK_FN T & operator[](int i) { return (&x)[i]; }
+    INK_FN const T & operator[](int i) const { return (&x)[i]; }
+};
+
+#define INK_VBIN(OP) \
+    template <class T> INK_FN ink_v2<T> operator OP(const ink_v2<T> & a, const ink_v2<T> & b) { return ink_v2<T>(T(a.x OP b.x), T(a.y OP b.y)); } \
+    template <class T> INK_FN ink_v2<T> operator OP(const ink_v2<T> & a, typename ink_id<T>::type b) { return ink_v2<T>(T(a.x OP b), T(a.y OP b)); } \
+    template <class T> INK_FN ink_v2<T> operator OP(typename ink_id<T>::type a, const ink_v2<T> & b) { return ink_v2<T>(T(a OP b.x), T(a OP b.y)); } \
+    template <class T> INK_FN ink_v3<T> operator OP(const ink_v3<T> & a, const ink_v3<T> & b) { return ink_v3<T>(T(a.x OP b.x), T(a.y OP b.y), T(a.z OP b.z)); } \
+    template <class T> INK_FN ink_v3<T> operator OP(const ink_v3<T> & a, typename ink_id<T>::type b) { return ink_v3<T>(T(a.x OP b), T(a.y OP b), T(a.z OP b)); } \
+    template <class T> INK_FN ink_v3<T> operator OP(typename ink_id<T>::type a, const ink_v3<T> & b) { return ink_v3<T>(T(a OP b.x), T(a OP b.y), T(a OP b.z)); } \
+    template <class T> INK_FN ink_v4<T> operator OP(const ink_v4<T> & a, const ink_v4<T> & b) { return ink_v4<T>(T(a.x OP b.x), T(a.y OP b.y), T(a.z OP b.z), T(a.w OP b.w)); } \
+    template <class T> INK_FN ink_v4<T> operator OP(const ink_v4<T> & a, typename ink_id<T>::type b) { return ink_v4<T>(T(a.x OP b), T(a.y OP b), T(a.z OP b), T(a.w OP b)); } \
+    template <class T> INK_FN ink_v4<T> operator OP(typename ink_id<T>::type a, const ink_v4<T> & b) { return ink_v4<T>(T(a OP b.x), T(a OP b.y), T(a OP b.z), T(a OP b.w)); } \
+    template <class T> INK_FN ink_v2<T> & operator OP##=(ink_v2<T> & a, const ink_v2<T> & b) { a = a OP b; return a; } \
+    template <class T> INK_FN ink_v2<T> & operator OP##=(ink_v2<T> & a, typename ink_id<T>::type b) { a = a OP b; return a; } \
+    template <class T> INK_FN ink_v3<T> & operator OP##=(ink_v3<T> & a, const ink_v3<T> & b) { a = a OP b; return a; } \
+    template <class T> INK_FN ink_v3<T> & operator OP##=(ink_v3<T> & a, typename ink_id<T>::type b) { a = a OP b; return a; } \
+    template <class T> INK_FN ink_v4<T> & operator OP##=(ink_v4<T> & a, const ink_v4<T> & b) { a = a OP b; return a; } \
+    template <class T> INK_FN ink_v4<T> & operator OP##=(ink_v4<T> & a, typename ink_id<T>::type b) { a = a OP b; return a; }
+INK_VBIN(+) INK_VBIN(-) INK_VBIN(*) INK_VBIN(/) INK_VBIN(&) INK_VBIN(|) INK_VBIN(^) INK_VBIN(<<) INK_VBIN(>>)
+#undef INK_VBIN
+template <class T> INK_FN ink_v2<T> operator-(const ink_v2<T> & a) { return ink_v2<T>(T(-a.x), T(-a.y)); }
+template <class T> INK_FN ink_v3<T> operator-(const ink_v3<T> & a) { return ink_v3<T>(T(-a.x), T(-a.y), T(-a.z)); }
+template <class T> INK_FN ink_v4<T> operator-(const ink_v4<T> & a) { return ink_v4<T>(T(-a.x), T(-a.y), T(-a.z), T(-a.w)); }
+template <class T> INK_FN ink_v4<T> operator~(const ink_v4<T> & a) { return ink_v4<T>(T(~a.x), T(~a.y), T(~a.z), T(~a.w)); }
+
+#define INK_VTYPES(T) \
+    typedef ink_v2<T> T##2; typedef ink_v3<T> T##3; typedef ink_v4<T> T##4; \
+    typedef ink_v2<T> packed_##T##2; typedef ink_p3<T> packed_##T##3; typedef ink_v4<T> packed_##T##4;
+INK_VTYPES(float) INK_VTYPES(half) INK_VTYPES(int) INK_VTYPES(uint) INK_VTYPES(short) INK_VTYPES(ushort)
+INK_VTYPES(schar) INK_VTYPES(uchar) INK_VTYPES(ulong) INK_VTYPES(bool)
+#undef INK_VTYPES
+// the translator renames MSL `char` to `schar`; these keep the vector names in step
+typedef schar4 char4; typedef schar2 char2; typedef schar3 char3;
+typedef packed_schar4 packed_char4; typedef packed_schar2 packed_char2; typedef packed_schar3 packed_char3;
+
+template <class T> struct ink_mk_t;
+template <> struct ink_mk_t<uint>    { static INK_FN uint    mk(uint x, uint, uint) { return x; } };
+template <> struct ink_mk_t<ushort>  { static INK_FN ushort  mk(uint x, uint, uint) { return (ushort) x; } };
+template <> struct ink_mk_t<int>     { static INK_FN int     mk(uint x, uint, uint) { return (int) x; } };
+template <> struct ink_mk_t<uint2>   { static INK_FN uint2   mk(uint x, uint y, uint) { return uint2(x, y); } };
+template <> struct ink_mk_t<uint3>   { static INK_FN uint3   mk(uint x, uint y, uint z) { return uint3(x, y, z); } };
+template <> struct ink_mk_t<ushort2> { static INK_FN ushort2 mk(uint x, uint y, uint) { return ushort2((ushort) x, (ushort) y); } };
+template <> struct ink_mk_t<ushort3> { static INK_FN ushort3 mk(uint x, uint y, uint z) { return ushort3((ushort) x, (ushort) y, (ushort) z); } };
+template <class T> INK_FN T ink_mk(uint x, uint y, uint z) { return ink_mk_t<T>::mk(x, y, z); }
+
+// ------------------------------------------------------------------------------------------
+// math
+// ------------------------------------------------------------------------------------------
+INK_FN float exp(float x) { return ::expf(x); }
+INK_FN float exp2(float x) { return ::exp2f(x); }
+INK_FN float log(float x) { return ::logf(x); }
+INK_FN float log2(float x) { return ::log2f(x); }
+INK_FN float sqrt(float x) { return ::sqrtf(x); }
+INK_FN float rsqrt(float x) { return 1.0f / ::sqrtf(x); }
+INK_FN float tanh(float x) { return ::tanhf(x); }
+INK_FN float fabs(float x) { return ::fabsf(x); }
+INK_FN float floor(float x) { return ::floorf(x); }
+INK_FN float ceil(float x) { return ::ceilf(x); }
+INK_FN float rint(float x) { return ::rintf(x); }
+INK_FN float round(float x) { return ::roundf(x); }
+INK_FN float trunc(float x) { return ::truncf(x); }
+INK_FN float pow(float x, float y) { return ::powf(x, y); }
+INK_FN float sin(float x) { return ::sinf(x); }
+INK_FN float cos(float x) { return ::cosf(x); }
+INK_FN float fma(float a, float b, float c) { return ::fmaf(a, b, c); }
+INK_FN float fmin(float a, float b) { return ::fminf(a, b); }
+INK_FN float fmax(float a, float b) { return ::fmaxf(a, b); }
+INK_FN float abs(float x) { return ::fabsf(x); }
+INK_FN int abs(int x) { return x < 0 ? -x : x; }
+INK_FN float sign(float x) { return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f); }
+INK_FN bool isnan(float x) { return x != x; }
+INK_FN bool isinf(float x) { return ::fabsf(x) == INFINITY; }
+INK_FN bool isfinite(float x) { return ::fabsf(x) < INFINITY; }
+INK_FN float saturate(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+INK_FN float mix(float a, float b, float t) { return a + (b - a) * t; }
+INK_FN float step(float e, float x) { return x < e ? 0.0f : 1.0f; }
+template <class T> INK_FN T select(T a, T b, bool c) { return c ? b : a; }
+#if defined(INK_CUDA)
+INK_FN uint popcount(uint x) { return (uint) __popc(x); }
+INK_FN uint clz(uint x) { return (uint) __clz((int) x); }
+INK_FN uint ctz(uint x) { return x ? (uint) (__ffs((int) x) - 1) : 32u; }
+INK_FN uint popcount(ulong x) { return (uint) __popcll(x); }
+#else
+INK_FN uint popcount(uint x) { return (uint) __builtin_popcount(x); }
+INK_FN uint clz(uint x) { return x ? (uint) __builtin_clz(x) : 32u; }
+INK_FN uint ctz(uint x) { return x ? (uint) __builtin_ctz(x) : 32u; }
+INK_FN uint popcount(ulong x) { return (uint) __builtin_popcountll(x); }
+#endif
+
+template <class A, class B> INK_FN auto min(A a, B b) -> decltype(a + b) { typedef decltype(a + b) R; return (R) b < (R) a ? (R) b : (R) a; }
+template <class A, class B> INK_FN auto max(A a, B b) -> decltype(a + b) { typedef decltype(a + b) R; return (R) a < (R) b ? (R) b : (R) a; }
+template <class A, class B, class C> INK_FN auto clamp(A x, B lo, C hi) -> decltype(x + lo + hi) {
+    typedef decltype(x + lo + hi) R; return (R) x < (R) lo ? (R) lo : ((R) hi < (R) x ? (R) hi : (R) x);
+}
+namespace precise { using ink_rt_ns_dummy = int; }
+namespace fast { using ink_rt_ns_dummy = int; }
+
+#define INK_VMAP1(NAME) \
+    template <class T> INK_FN ink_v4<T> NAME(const ink_v4<T> & a) { return ink_v4<T>(T(NAME(a.x)), T(NAME(a.y)), T(NAME(a.z)), T(NAME(a.w))); } \
+    template <class T> INK_FN ink_v2<T> NAME(const ink_v2<T> & a) { return ink_v2<T>(T(NAME(a.x)), T(NAME(a.y))); }
+INK_VMAP1(exp) INK_VMAP1(fabs) INK_VMAP1(abs) INK_VMAP1(sqrt) INK_VMAP1(rsqrt) INK_VMAP1(tanh) INK_VMAP1(floor) INK_VMAP1(rint)
+#undef INK_VMAP1
+template <class T> INK_FN ink_v4<T> min(const ink_v4<T> & a, const ink_v4<T> & b) { return ink_v4<T>(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z), min(a.w, b.w)); }
+template <class T> INK_FN ink_v4<T> max(const ink_v4<T> & a, const ink_v4<T> & b) { return ink_v4<T>(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z), max(a.w, b.w)); }
+template <class T> INK_FN ink_v4<T> min(const ink_v4<T> & a, typename ink_id<T>::type b) { return min(a, ink_v4<T>(b)); }
+template <class T> INK_FN ink_v4<T> max(const ink_v4<T> & a, typename ink_id<T>::type b) { return max(a, ink_v4<T>(b)); }
+template <class T> INK_FN ink_v4<T> clamp(const ink_v4<T> & x, typename ink_id<T>::type lo, typename ink_id<T>::type hi) { return min(max(x, lo), hi); }
+template <class T> INK_FN ink_v4<T> clamp(const ink_v4<T> & x, const ink_v4<T> & lo, const ink_v4<T> & hi) { return min(max(x, lo), hi); }
+INK_FN float dot(const float4 & a, const float4 & b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+INK_FN float dot(const float2 & a, const float2 & b) { return a.x * b.x + a.y * b.y; }
+INK_FN float dot(const float3 & a, const float3 & b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+INK_FN half4 fma(const half4 & a, const half4 & b, const half4 & c) { return half4(half(fma((float) a.x, (float) b.x, (float) c.x)), half(fma((float) a.y, (float) b.y, (float) c.y)), half(fma((float) a.z, (float) b.z, (float) c.z)), half(fma((float) a.w, (float) b.w, (float) c.w))); }
+INK_FN float4 fma(const float4 & a, const float4 & b, const float4 & c) { return float4(fma(a.x, b.x, c.x), fma(a.y, b.y, c.y), fma(a.z, b.z, c.z), fma(a.w, b.w, c.w)); }
+INK_FN float4 fma(const float4 & a, float b, float c) { return float4(fma(a.x, b, c), fma(a.y, b, c), fma(a.z, b, c), fma(a.w, b, c)); }
+INK_FN float4 fma(const float4 & a, const float4 & b, float c) { return fma(a, b, float4(c)); }
+INK_FN float4 fma(const float4 & a, float b, const float4 & c) { return fma(a, float4(b), c); }
+namespace precise { INK_FN float fma(float a, float b, float c) { return ::fmaf(a, b, c); }
+                    INK_FN float4 fma(const float4 & a, const float4 & b, const float4 & c) { return INK_NS::fma(a, b, c); } }
+
+// ------------------------------------------------------------------------------------------
+// simdgroup shuffles (target specific) and the reductions built on them (shared, so that the
+// emulator and the GPUs add in the same order)
+// ------------------------------------------------------------------------------------------
+#if defined(INK_EMU)
+template <class T> INK_FN T ink_shfl_any(T v, int src) {
+    unsigned long long u = 0; memcpy(&u, &v, sizeof(T)); u = ink_emu_shfl(u, src); T r; memcpy(&r, &u, sizeof(T)); return r;
+}
+#define INK_LANE ((int) (threadIdx.x & 31u))
+INK_FN float ink_shfl(float v, int src) { return ink_shfl_any(v, src & 31); }
+INK_FN int   ink_shfl(int v, int src)   { return ink_shfl_any(v, src & 31); }
+INK_FN uint  ink_shfl(uint v, int src)  { return ink_shfl_any(v, src & 31); }
+INK_FN float ink_shfl_xor(float v, int m) { return ink_shfl_any(v, INK_LANE ^ m); }
+INK_FN int   ink_shfl_xor(int v, int m)   { return ink_shfl_any(v, INK_LANE ^ m); }
+INK_FN uint  ink_shfl_xor(uint v, int m)  { return ink_shfl_any(v, INK_LANE ^ m); }
+INK_FN float ink_shfl_up(float v, int d) { const int l = INK_LANE; return ink_shfl_any(v, l >= d ? l - d : l); }
+INK_FN int   ink_shfl_up(int v, int d)   { const int l = INK_LANE; return ink_shfl_any(v, l >= d ? l - d : l); }
+INK_FN uint  ink_shfl_up(uint v, int d)  { const int l = INK_LANE; return ink_shfl_any(v, l >= d ? l - d : l); }
+INK_FN void __syncthreads() { ink_emu_sync(); }
+INK_FN void __threadfence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+INK_FN uint atomicAdd(uint * p, uint v) { return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); }
+INK_FN uint atomicOr(uint * p, uint v) { return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); }
+INK_FN uint atomicAnd(uint * p, uint v) { return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); }
+INK_FN uint atomicMax(uint * p, uint v) { uint o = __atomic_load_n(p, __ATOMIC_SEQ_CST); while (o < v && !__atomic_compare_exchange_n(p, &o, v, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {} return o; }
+INK_FN uint atomicMin(uint * p, uint v) { uint o = __atomic_load_n(p, __ATOMIC_SEQ_CST); while (o > v && !__atomic_compare_exchange_n(p, &o, v, true, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {} return o; }
+INK_FN uint atomicExch(uint * p, uint v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+INK_FN uint atomicCAS(uint * p, uint cmp, uint v) { __atomic_compare_exchange_n(p, &cmp, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp; }
+INK_FN uint ink_aload(const uint * p) { return __atomic_load_n(p, __ATOMIC_SEQ_CST); }
+INK_FN void ink_astore(uint * p, uint v) { __atomic_store_n(p, v, __ATOMIC_SEQ_CST); }
+#elif defined(INK_HIP)
+INK_FN float ink_shfl(float v, int src) { return __shfl(v, src & 31, 32); }
+INK_FN int   ink_shfl(int v, int src)   { return __shfl(v, src & 31, 32); }
+INK_FN uint  ink_shfl(uint v, int src)  { return (uint) __shfl((int) v, src & 31, 32); }
+INK_FN float ink_shfl_xor(float v, int m) { return __shfl_xor(v, m, 32); }
+INK_FN int   ink_shfl_xor(int v, int m)   { return __shfl_xor(v, m, 32); }
+INK_FN uint  ink_shfl_xor(uint v, int m)  { return (uint) __shfl_xor((int) v, m, 32); }
+INK_FN float ink_shfl_up(float v, int d) { return __shfl_up(v, (unsigned) d, 32); }
+INK_FN int   ink_shfl_up(int v, int d)   { return __shfl_up(v, (unsigned) d, 32); }
+INK_FN uint  ink_shfl_up(uint v, int d)  { return (uint) __shfl_up((int) v, (unsigned) d, 32); }
+INK_FN uint ink_aload(const uint * p) { return *(const volatile uint *) p; }
+INK_FN void ink_astore(uint * p, uint v) { *(volatile uint *) p = v; }
+#else
+#define INK_FULL 0xffffffffu
+INK_FN float ink_shfl(float v, int src) { return __shfl_sync(INK_FULL, v, src & 31, 32); }
+INK_FN int   ink_shfl(int v, int src)   { return __shfl_sync(INK_FULL, v, src & 31, 32); }
+INK_FN uint  ink_shfl(uint v, int src)  { return __shfl_sync(INK_FULL, v, src & 31, 32); }
+INK_FN float ink_shfl_xor(float v, int m) { return __shfl_xor_sync(INK_FULL, v, m, 32); }
+INK_FN int   ink_shfl_xor(int v, int m)   { return __shfl_xor_sync(INK_FULL, v, m, 32); }
+INK_FN uint  ink_shfl_xor(uint v, int m)  { return __shfl_xor_sync(INK_FULL, v, m, 32); }
+INK_FN float ink_shfl_up(float v, int d) { return __shfl_up_sync(INK_FULL, v, (unsigned) d, 32); }
+INK_FN int   ink_shfl_up(int v, int d)   { return __shfl_up_sync(INK_FULL, v, (unsigned) d, 32); }
+INK_FN uint  ink_shfl_up(uint v, int d)  { return __shfl_up_sync(INK_FULL, v, (unsigned) d, 32); }
+INK_FN uint ink_aload(const uint * p) { return *(const volatile uint *) p; }
+INK_FN void ink_astore(uint * p, uint v) { *(volatile uint *) p = v; }
+#endif
+
+#define INK_SIMD(T) \
+    INK_FN T simd_shuffle(T v, ushort lane) { return ink_shfl(v, (int) lane); } \
+    INK_FN T simd_shuffle_xor(T v, ushort m) { return ink_shfl_xor(v, (int) m); } \
+    INK_FN T simd_broadcast(T v, ushort lane) { return ink_shfl(v, (int) lane); } \
+    INK_FN T simd_sum(T v) { v += ink_shfl_xor(v, 16); v += ink_shfl_xor(v, 8); v += ink_shfl_xor(v, 4); v += ink_shfl_xor(v, 2); v += ink_shfl_xor(v, 1); return v; } \
+    INK_FN T simd_max(T v) { for (int m = 16; m > 0; m >>= 1) { const T o = ink_shfl_xor(v, m); v = o > v ? o : v; } return v; } \
+    INK_FN T simd_min(T v) { for (int m = 16; m > 0; m >>= 1) { const T o = ink_shfl_xor(v, m); v = o < v ? o : v; } return v; } \
+    INK_FN T simd_prefix_inclusive_sum(T v) { const int l = (int) (threadIdx.x & 31u); for (int d = 1; d < 32; d <<= 1) { const T o = ink_shfl_up(v, d); if (l >= d) v += o; } return v; } \
+    INK_FN T simd_prefix_exclusive_sum(T v) { return simd_prefix_inclusive_sum(v) - v; }
+INK_SIMD(float) INK_SIMD(int) INK_SIMD(uint)
+#undef INK_SIMD
+INK_FN float4 simd_shuffle(const float4 & v, ushort lane) { return float4(ink_shfl(v.x, lane), ink_shfl(v.y, lane), ink_shfl(v.z, lane), ink_shfl(v.w, lane)); }
+INK_FN float4 simd_shuffle_xor(const float4 & v, ushort m) { return float4(ink_shfl_xor(v.x, m), ink_shfl_xor(v.y, m), ink_shfl_xor(v.z, m), ink_shfl_xor(v.w, m)); }
+INK_FN float4 simd_sum(const float4 & v) { return float4(simd_sum(v.x), simd_sum(v.y), simd_sum(v.z), simd_sum(v.w)); }
+INK_FN bool simd_any(bool b) { return simd_max((int) b) != 0; }
+INK_FN bool simd_all(bool b) { return simd_min((int) b) != 0; }
+
+namespace mem_flags { enum ink_mem_flags { mem_none = 0, mem_device = 1, mem_threadgroup = 2, mem_texture = 4 }; }
+INK_FN void threadgroup_barrier(int flags) { if (flags & mem_flags::mem_device) __threadfence(); __syncthreads(); }
+INK_FN void simdgroup_barrier(int flags) { if (flags & mem_flags::mem_device) __threadfence(); }
+
+// ------------------------------------------------------------------------------------------
+// atomics
+// ------------------------------------------------------------------------------------------
+struct atomic_uint { uint v; };
+struct atomic_int { int v; };
+enum memory_order { memory_order_relaxed, memory_order_acquire, memory_order_release, memory_order_acq_rel, memory_order_seq_cst };
+enum ink_thread_scope { thread_scope_thread, thread_scope_simdgroup, thread_scope_threadgroup, thread_scope_device };
+INK_FN uint atomic_fetch_add_explicit(atomic_uint * p, uint v, memory_order) { return atomicAdd(&p->v, v); }
+INK_FN uint atomic_fetch_sub_explicit(atomic_uint * p, uint v, memory_order) { return atomicAdd(&p->v, 0u - v); }
+INK_FN uint atomic_fetch_or_explicit(atomic_uint * p, uint v, memory_order) { return atomicOr(&p->v, v); }
+INK_FN uint atomic_fetch_and_explicit(atomic_uint * p, uint v, memory_order) { return atomicAnd(&p->v, v); }
+INK_FN uint atomic_fetch_max_explicit(atomic_uint * p, uint v, memory_order) { return atomicMax(&p->v, v); }
+INK_FN uint atomic_fetch_min_explicit(atomic_uint * p, uint v, memory_order) { return atomicMin(&p->v, v); }
+INK_FN uint atomic_exchange_explicit(atomic_uint * p, uint v, memory_order) { return atomicExch(&p->v, v); }
+INK_FN uint atomic_load_explicit(const atomic_uint * p, memory_order) { return ink_aload(&p->v); }
+INK_FN void atomic_store_explicit(atomic_uint * p, uint v, memory_order) { ink_astore(&p->v, v); }
+INK_FN int atomic_fetch_add_explicit(atomic_int * p, int v, memory_order) { return (int) atomicAdd((uint *) &p->v, (uint) v); }
+INK_FN int atomic_load_explicit(const atomic_int * p, memory_order) { return (int) ink_aload((const uint *) &p->v); }
+INK_FN void atomic_store_explicit(atomic_int * p, int v, memory_order) { ink_astore((uint *) &p->v, (uint) v); }
+INK_FN void atomic_thread_fence(int, memory_order, ink_thread_scope) { __threadfence(); }
+
+// ------------------------------------------------------------------------------------------
+// 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the
+// next barrier (this is how every kernel uses it); the accumulator keeps 2 of the 64 result
+// elements in each of the 32 lanes. m(i, j) = p[i * stride + j], or p[j * stride + i] transposed.
+// ------------------------------------------------------------------------------------------
+template <class T> struct ink_sgm {
+    const T * p; uint stride; uint tr;
+    float acc[2];
+    INK_FN float at(uint i, uint j) const { return (float) (tr ? p[j * stride + i] : p[i * stride + j]); }
+};
+typedef ink_sgm<float> simdgroup_float8x8;
+typedef ink_sgm<half> simdgroup_half8x8;
+template <class T, int C, int R> INK_FN ink_sgm<T> make_filled_simdgroup_matrix(float v) {
+    ink_sgm<T> m; m.p = 0; m.stride = 0; m.tr = 0; m.acc[0] = v; m.acc[1] = v; return m;
+}
+template <class T> INK_FN void simdgroup_load(ink_sgm<T> & m, const T * p, ulong stride = 8, ulong2 origin = ulong2(0, 0), bool transpose = false) {
+    m.p = p + origin.y * stride + origin.x; m.stride = (uint) stride; m.tr = transpose ? 1u : 0u;
+}
+template <class TA, class TB> INK_FN void simdgroup_multiply_accumulate(ink_sgm<float> & d, const ink_sgm<TA> & a, const ink_sgm<TB> & b, const ink_sgm<float> & c) {
+    const uint lane = threadIdx.x & 31u;
+    float r[2];
+    for (uint e = 0; e < 2; e++) {
+        const uint idx = lane * 2 + e, i = idx >> 3, j = idx & 7u;
+        float s = c.acc[e];
+        for (uint k = 0; k < 8; k++) s += a.at(i, k) * b.at(k, j);
+        r[e] = s;
+    }
+    d.acc[0] = r[0]; d.acc[1] = r[1];
+}
+template <class TA, class TB> INK_FN void simdgroup_multiply(ink_sgm<float> & d, const ink_sgm<TA> & a, const ink_sgm<TB> & b) {
+    ink_sgm<float> z; z.acc[0] = 0.0f; z.acc[1] = 0.0f; simdgroup_multiply_accumulate(d, a, b, z);
+}
+template <class T> INK_FN void simdgroup_store(const ink_sgm<float> & m, T * p, ulong stride = 8, ulong2 origin = ulong2(0, 0), bool transpose = false) {
+    const uint lane = threadIdx.x & 31u;
+    T * q = p + origin.y * stride + origin.x;
+    for (uint e = 0; e < 2; e++) {
+        const uint idx = lane * 2 + e, i = idx >> 3, j = idx & 7u;
+        if (transpose) q[j * stride + i] = T(m.acc[e]); else q[i * stride + j] = T(m.acc[e]);
+    }
+}
+
+#endif // INK_RT_H

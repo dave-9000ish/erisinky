@@ -1,0 +1,583 @@
+//! NVIDIA CUDA and AMD ROCm (HIP) driver. Both vendors expose the same model with the same call
+//! shapes (the HIP API is a port of the CUDA driver API), so one driver serves both. The vendor
+//! libraries are loaded at run time with `dlopen`: one binary runs on either GPU, and the build
+//! needs no SDK.
+//!
+//!   CUDA: libcuda.so.1 (driver) + libnvrtc.so (run-time compiler, part of the CUDA toolkit and
+//!         of the `nvidia-cuda-nvrtc-cu12` wheel)
+//!   HIP:  libamdhip64.so (runtime; hiprtc is inside it, or in libhiprtc.so on ROCm 6)
+//!
+//! Kernel libraries are compiled once and cached on disk (`~/.cache/inkling/kernels/`).
+
+use super::{BufKind, Launch, NBUF};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Vendor { Cuda, Hip }
+
+struct Lib { h: *mut c_void, name: String }
+
+impl Lib {
+    fn open(names: &[String]) -> Result<Lib, String> {
+        let mut errs = Vec::new();
+        for n in names {
+            let c = CString::new(n.as_str()).unwrap();
+            let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+            if !h.is_null() { return Ok(Lib { h, name: n.clone() }); }
+            let e = unsafe { libc::dlerror() };
+            if !e.is_null() { errs.push(unsafe { CStr::from_ptr(e) }.to_string_lossy().to_string()); }
+        }
+        Err(format!("cannot load any of {:?} ({})", names, errs.first().cloned().unwrap_or_default()))
+    }
+    fn sym(&self, name: &str) -> Result<*mut c_void, String> {
+        let c = CString::new(name).unwrap();
+        let p = unsafe { libc::dlsym(self.h, c.as_ptr()) };
+        if p.is_null() { Err(format!("{}: symbol {name} not found", self.name)) } else { Ok(p) }
+    }
+    fn sym_any(&self, names: &[&str]) -> Result<*mut c_void, String> {
+        let mut last = String::new();
+        for n in names { match self.sym(n) { Ok(p) => return Ok(p), Err(e) => last = e } }
+        Err(last)
+    }
+}
+
+type FnInit = unsafe extern "C" fn(c_uint) -> c_int;
+type FnDevGet = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type FnDevName = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+type FnCtxCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint, c_int) -> c_int;
+type FnSetDevice = unsafe extern "C" fn(c_int) -> c_int;
+type FnMemInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
+type FnModLoad = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int;
+type FnModGetFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
+type FnAlloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+type FnAllocManaged = unsafe extern "C" fn(*mut u64, usize, c_uint) -> c_int;
+type FnFree = unsafe extern "C" fn(u64) -> c_int;
+type FnMemset8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
+type FnHipMemset = unsafe extern "C" fn(u64, c_int, usize) -> c_int;
+type FnH2D = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
+type FnD2H = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type FnStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
+type FnStreamSync = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnLaunch = unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> c_int;
+type FnRtcCreate = unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int, *const *const c_char, *const *const c_char) -> c_int;
+type FnRtcCompile = unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int;
+type FnRtcSize = unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int;
+type FnRtcGet = unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int;
+type FnRtcDestroy = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+
+struct Api {
+    mem_info: FnMemInfo,
+    mod_load: FnModLoad,
+    mod_get_fn: FnModGetFn,
+    alloc: FnAlloc,
+    alloc_managed: FnAllocManaged,
+    free: FnFree,
+    memset8: Option<FnMemset8>,
+    hip_memset: Option<FnHipMemset>,
+    h2d: FnH2D,
+    d2h: FnD2H,
+    stream_sync: FnStreamSync,
+    launch: FnLaunch,
+    rtc_create: FnRtcCreate,
+    rtc_compile: FnRtcCompile,
+    rtc_log_size: FnRtcSize,
+    rtc_log: FnRtcGet,
+    rtc_code_size: FnRtcSize,
+    rtc_code: FnRtcGet,
+    rtc_destroy: FnRtcDestroy,
+}
+
+/// Staging memory of committed launches (bind blocks and setBytes data).
+pub struct Staged;
+
+struct LogEntry { f: u64, bind: u64, grid: (u32, u32, u32), tg: u32 }
+
+pub struct CudaDrv {
+    pub vendor: Vendor,
+    api: Api,
+    name: String,
+    stream: *mut c_void,
+    /// compiled libraries: id -> module handle
+    mods: RefCell<HashMap<u64, *mut c_void>>,
+    /// staging ring in device memory: (address, size, used since the last sync)
+    ring: Cell<(u64, usize, usize)>,
+    /// context words (fault flag and fault records), device memory
+    ctx: u64,
+    /// launches since the last sync, in order (for a replay after a fault)
+    log: RefCell<Vec<LogEntry>>,
+    /// repairs a fault: gets the fault records, returns false if it cannot repair
+    pub(crate) fault_handler: RefCell<Option<Box<dyn FnMut(&CudaDrv, &[u32]) -> bool>>>,
+    /// one CPU+GPU addressable allocation style: true = managed (unified) memory works on this device
+    managed: bool,
+    pub(crate) stats: Cell<DrvStats>,
+    _libs: Vec<Lib>,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct DrvStats { pub launches: u64, pub syncs: u64, pub faults: u64, pub replayed: u64, pub staged_bytes: u64 }
+
+pub const CTX_WORDS: usize = 4096;
+const RING_BYTES: usize = 64 << 20;
+
+fn check(vendor: Vendor, what: &str, rc: c_int) {
+    if rc != 0 { panic!("{} {what} failed with error {rc}{}", if vendor == Vendor::Cuda { "CUDA" } else { "HIP" }, hint(vendor, rc)); }
+}
+fn hint(vendor: Vendor, rc: c_int) -> &'static str {
+    match (vendor, rc) {
+        (_, 2) => " (out of GPU memory: lower --vram or -c)",
+        (Vendor::Cuda, 700) | (Vendor::Hip, 700) => " (a kernel read or wrote an illegal address)",
+        _ => "",
+    }
+}
+
+fn nvrtc_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("INK_NVRTC") { v.push(p); }
+    for n in ["libnvrtc.so", "libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so.11.1", "libnvrtc.so.11.0", "nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll"] { v.push(n.to_string()); }
+    let mut dirs: Vec<String> = Vec::new();
+    for k in ["CUDA_HOME", "CUDA_PATH", "CUDA_ROOT"] { if let Ok(p) = std::env::var(k) { dirs.push(format!("{p}/lib64")); dirs.push(format!("{p}/lib")); } }
+    dirs.push("/usr/local/cuda/lib64".into());
+    dirs.push("/opt/cuda/lib64".into());
+    dirs.push("/usr/lib/x86_64-linux-gnu".into());
+    // pip wheels: <site-packages>/nvidia/cuda_nvrtc/lib
+    for root in ["/usr/local/lib", "/usr/lib", &format!("{}/.local/lib", std::env::var("HOME").unwrap_or_default())] {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with("python3") {
+                    for sp in ["site-packages", "dist-packages"] { dirs.push(format!("{root}/{n}/{sp}/nvidia/cuda_nvrtc/lib")); }
+                }
+            }
+        }
+    }
+    for d in dirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with("libnvrtc.so") && !n.contains("builtins")).collect();
+            names.sort();
+            for n in names.into_iter().rev() { v.push(format!("{d}/{n}")); }
+        }
+    }
+    v
+}
+
+fn hip_candidates() -> Vec<String> {
+    let mut v = Vec::new();
+    if let Ok(p) = std::env::var("INK_HIP") { v.push(p); }
+    for n in ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5", "amdhip64_7.dll", "amdhip64_6.dll", "amdhip64.dll"] { v.push(n.to_string()); }
+    let mut dirs: Vec<String> = Vec::new();
+    for k in ["ROCM_PATH", "HIP_PATH", "ROCM_HOME"] { if let Ok(p) = std::env::var(k) { dirs.push(format!("{p}/lib")); } }
+    dirs.push("/opt/rocm/lib".into());
+    if let Ok(rd) = std::fs::read_dir("/opt") {
+        for e in rd.flatten() { let n = e.file_name().to_string_lossy().to_string(); if n.starts_with("rocm-") { dirs.push(format!("/opt/{n}/lib")); } }
+    }
+    for d in dirs { for n in ["libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5"] { v.push(format!("{d}/{n}")); } }
+    v
+}
+
+macro_rules! sym {
+    ($lib:expr, $ty:ty, $($name:expr),+) => { unsafe { std::mem::transmute::<*mut c_void, $ty>($lib.sym_any(&[$($name),+])?) } };
+}
+
+impl CudaDrv {
+    /// `want`: "cuda", "hip" / "rocm", or "" (try CUDA, then HIP)
+    pub fn open(want: &str) -> Result<CudaDrv, String> {
+        match want {
+            "cuda" | "nvidia" => Self::open_cuda(),
+            "hip" | "rocm" | "amd" => Self::open_hip(),
+            "" => Self::open_cuda().or_else(|e1| Self::open_hip().map_err(|e2| format!("CUDA: {e1}; HIP: {e2}"))),
+            other => Err(format!("unknown INK_BACKEND `{other}` (cuda, hip, emu)")),
+        }
+    }
+
+    fn open_cuda() -> Result<CudaDrv, String> {
+        let cu = Lib::open(&["libcuda.so.1".to_string(), "libcuda.so".to_string(), "nvcuda.dll".to_string()])?;
+        let rtc = Lib::open(&nvrtc_candidates()).map_err(|e| format!("{e}. NVRTC comes with the CUDA toolkit; `pip install nvidia-cuda-nvrtc-cu12` also provides it (or set INK_NVRTC=/path/to/libnvrtc.so)"))?;
+        let init: FnInit = sym!(cu, FnInit, "cuInit");
+        let dev_get: FnDevGet = sym!(cu, FnDevGet, "cuDeviceGet");
+        let dev_name: FnDevName = sym!(cu, FnDevName, "cuDeviceGetName");
+        let ctx_create: FnCtxCreate = sym!(cu, FnCtxCreate, "cuCtxCreate_v2");
+        let stream_create: FnStreamCreate = sym!(cu, FnStreamCreate, "cuStreamCreate");
+        let api = Api {
+            mem_info: sym!(cu, FnMemInfo, "cuMemGetInfo_v2"),
+            mod_load: sym!(cu, FnModLoad, "cuModuleLoadData"),
+            mod_get_fn: sym!(cu, FnModGetFn, "cuModuleGetFunction"),
+            alloc: sym!(cu, FnAlloc, "cuMemAlloc_v2"),
+            alloc_managed: sym!(cu, FnAllocManaged, "cuMemAllocManaged"),
+            free: sym!(cu, FnFree, "cuMemFree_v2"),
+            memset8: Some(sym!(cu, FnMemset8, "cuMemsetD8_v2")),
+            hip_memset: None,
+            h2d: sym!(cu, FnH2D, "cuMemcpyHtoD_v2"),
+            d2h: sym!(cu, FnD2H, "cuMemcpyDtoH_v2"),
+            stream_sync: sym!(cu, FnStreamSync, "cuStreamSynchronize"),
+            launch: sym!(cu, FnLaunch, "cuLaunchKernel"),
+            rtc_create: sym!(rtc, FnRtcCreate, "nvrtcCreateProgram"),
+            rtc_compile: sym!(rtc, FnRtcCompile, "nvrtcCompileProgram"),
+            rtc_log_size: sym!(rtc, FnRtcSize, "nvrtcGetProgramLogSize"),
+            rtc_log: sym!(rtc, FnRtcGet, "nvrtcGetProgramLog"),
+            rtc_code_size: sym!(rtc, FnRtcSize, "nvrtcGetPTXSize"),
+            rtc_code: sym!(rtc, FnRtcGet, "nvrtcGetPTX"),
+            rtc_destroy: sym!(rtc, FnRtcDestroy, "nvrtcDestroyProgram"),
+        };
+        let v = Vendor::Cuda;
+        let ordinal: c_int = std::env::var("INK_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let rc = unsafe { init(0) };
+        if rc != 0 { return Err(format!("cuInit failed with error {rc} (no NVIDIA GPU or driver)")); }
+        let mut dev: c_int = 0;
+        let rc = unsafe { dev_get(&mut dev, ordinal) };
+        if rc != 0 { return Err(format!("cuDeviceGet({ordinal}) failed with error {rc}")); }
+        let mut nb = [0 as c_char; 256];
+        unsafe { dev_name(nb.as_mut_ptr(), 255, dev); }
+        let name = unsafe { CStr::from_ptr(nb.as_ptr()) }.to_string_lossy().to_string();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        check(v, "cuCtxCreate", unsafe { ctx_create(&mut ctx, 0, dev) });
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        check(v, "cuStreamCreate", unsafe { stream_create(&mut stream, 1) });      // 1 = non-blocking
+        Self::finish(v, api, name, stream, vec![cu, rtc])
+    }
+
+    fn open_hip() -> Result<CudaDrv, String> {
+        let hip = Lib::open(&hip_candidates())?;
+        // hiprtc: inside libamdhip64 (ROCm 5), or its own library (ROCm 6+)
+        let rtc = if hip.sym("hiprtcCreateProgram").is_ok() { None } else {
+            let mut names = vec!["libhiprtc.so".to_string(), "libhiprtc.so.7".to_string(), "libhiprtc.so.6".to_string(), "hiprtc.dll".to_string()];
+            if let Some(dir) = std::path::Path::new(&hip.name).parent().filter(|d| !d.as_os_str().is_empty()) {
+                for n in ["libhiprtc.so", "libhiprtc.so.7", "libhiprtc.so.6"] { names.push(format!("{}/{n}", dir.display())); }
+            }
+            Some(Lib::open(&names)?)
+        };
+        let r = rtc.as_ref().unwrap_or(&hip);
+        let init: FnInit = sym!(hip, FnInit, "hipInit");
+        let set_device: FnSetDevice = sym!(hip, FnSetDevice, "hipSetDevice");
+        let dev_get: FnDevGet = sym!(hip, FnDevGet, "hipDeviceGet");
+        let dev_name: FnDevName = sym!(hip, FnDevName, "hipDeviceGetName");
+        let stream_create: FnStreamCreate = sym!(hip, FnStreamCreate, "hipStreamCreateWithFlags");
+        let api = Api {
+            mem_info: sym!(hip, FnMemInfo, "hipMemGetInfo"),
+            mod_load: sym!(hip, FnModLoad, "hipModuleLoadData"),
+            mod_get_fn: sym!(hip, FnModGetFn, "hipModuleGetFunction"),
+            alloc: sym!(hip, FnAlloc, "hipMalloc"),
+            alloc_managed: sym!(hip, FnAllocManaged, "hipMallocManaged"),
+            free: sym!(hip, FnFree, "hipFree"),
+            memset8: None,
+            hip_memset: Some(sym!(hip, FnHipMemset, "hipMemset")),
+            h2d: sym!(hip, FnH2D, "hipMemcpyHtoD"),
+            d2h: sym!(hip, FnD2H, "hipMemcpyDtoH"),
+            stream_sync: sym!(hip, FnStreamSync, "hipStreamSynchronize"),
+            launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
+            rtc_create: sym!(r, FnRtcCreate, "hiprtcCreateProgram"),
+            rtc_compile: sym!(r, FnRtcCompile, "hiprtcCompileProgram"),
+            rtc_log_size: sym!(r, FnRtcSize, "hiprtcGetProgramLogSize"),
+            rtc_log: sym!(r, FnRtcGet, "hiprtcGetProgramLog"),
+            rtc_code_size: sym!(r, FnRtcSize, "hiprtcGetCodeSize"),
+            rtc_code: sym!(r, FnRtcGet, "hiprtcGetCode"),
+            rtc_destroy: sym!(r, FnRtcDestroy, "hiprtcDestroyProgram"),
+        };
+        let v = Vendor::Hip;
+        let ordinal: c_int = std::env::var("INK_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let rc = unsafe { init(0) };
+        if rc != 0 { return Err(format!("hipInit failed with error {rc} (no AMD GPU or ROCm runtime)")); }
+        let rc = unsafe { set_device(ordinal) };
+        if rc != 0 { return Err(format!("hipSetDevice({ordinal}) failed with error {rc}")); }
+        let mut dev: c_int = 0;
+        unsafe { dev_get(&mut dev, ordinal); }
+        let mut nb = [0 as c_char; 256];
+        unsafe { dev_name(nb.as_mut_ptr(), 255, dev); }
+        let name = unsafe { CStr::from_ptr(nb.as_ptr()) }.to_string_lossy().to_string();
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        check(v, "hipStreamCreateWithFlags", unsafe { stream_create(&mut stream, 1) });
+        let mut libs = vec![hip];
+        if let Some(r) = rtc { libs.push(r); }
+        Self::finish(v, api, name, stream, libs)
+    }
+
+    fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
+        let mut d = CudaDrv {
+            vendor, api, name, stream, mods: Default::default(), ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
+            fault_handler: RefCell::new(None), managed: true, stats: Default::default(), _libs: libs,
+        };
+        // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
+        // so it is only a switch for the probe below)
+        d.managed = std::env::var("INK_NO_MANAGED").is_err();
+        let (ctx, _) = d.alloc(CTX_WORDS * 4, BufKind::Device);
+        d.ctx = ctx;
+        let (ring, _) = d.alloc(RING_BYTES, BufKind::Device);
+        d.ring.set((ring, RING_BYTES, 0));
+        let (total, free) = d.mem();
+        eprintln!("[inkling] {} backend: {} ({:.1} GiB total, {:.1} GiB free)", if vendor == Vendor::Cuda { "CUDA" } else { "ROCm/HIP" },
+                  d.name, total as f64 / (1u64 << 30) as f64, free as f64 / (1u64 << 30) as f64);
+        Ok(d)
+    }
+
+    pub fn name(&self) -> String { self.name.clone() }
+    pub fn ctx_addr(&self) -> u64 { self.ctx }
+
+    /// (total, free) bytes of device memory
+    pub fn mem(&self) -> (usize, usize) {
+        let (mut free, mut total) = (0usize, 0usize);
+        check(self.vendor, "MemGetInfo", unsafe { (self.api.mem_info)(&mut free, &mut total) });
+        (total, free)
+    }
+
+    fn zero(&self, dev: u64, len: usize) {
+        if let Some(f) = self.api.memset8 { check(self.vendor, "memset", unsafe { f(dev, 0, len) }); }
+        else if let Some(f) = self.api.hip_memset { check(self.vendor, "memset", unsafe { f(dev, 0, len) }); }
+    }
+
+    /// Returns (device address, host address or null). All buffers start zero-filled, as Metal buffers do.
+    pub fn alloc(&self, len: usize, kind: BufKind) -> (u64, *mut u8) {
+        let mut p: u64 = 0;
+        match kind {
+            BufKind::Shared => {
+                // managed (unified) memory: one address for the CPU and the GPU; pages move to the side that uses them
+                let rc = unsafe { (self.api.alloc_managed)(&mut p, len, 1) };
+                if rc != 0 { panic!("cannot allocate {} MiB of CPU+GPU shared memory (error {rc}){}", len >> 20, hint(self.vendor, rc)); }
+                self.zero(p, len);
+                (p, p as *mut u8)
+            }
+            _ => {
+                let rc = unsafe { (self.api.alloc)(&mut p, len) };
+                if rc != 0 {
+                    let (total, free) = self.mem();
+                    panic!("cannot allocate {} MiB of GPU memory (error {rc}; {} MiB free of {} MiB). Lower --vram, -c or INK_CHUNK.", len >> 20, free >> 20, total >> 20);
+                }
+                self.zero(p, len);
+                (p, std::ptr::null_mut())
+            }
+        }
+    }
+
+    pub fn free(&self, dev: u64, _host: *mut u8, _len: usize, _kind: BufKind) {
+        unsafe { (self.api.free)(dev); }
+    }
+
+    pub fn h2d(&self, dev: u64, src: &[u8]) {
+        if src.is_empty() { return; }
+        check(self.vendor, "copy to the device", unsafe { (self.api.h2d)(dev, src.as_ptr() as *const c_void, src.len()) });
+    }
+    pub fn d2h(&self, dev: u64, dst: &mut [u8]) {
+        if dst.is_empty() { return; }
+        check(self.vendor, "copy from the device", unsafe { (self.api.d2h)(dst.as_mut_ptr() as *mut c_void, dev, dst.len()) });
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // kernel libraries
+    // ---------------------------------------------------------------------------------------
+    fn cache_path(&self, key: u64) -> Option<std::path::PathBuf> {
+        if std::env::var("INK_NO_KERNEL_CACHE").is_ok() { return None; }
+        let base = std::env::var("XDG_CACHE_HOME").ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+        let dir = base.join("inkling").join("kernels");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(format!("{}-{key:016x}.bin", if self.vendor == Vendor::Cuda { "cuda" } else { "hip" })))
+    }
+
+    /// Full source handed to the run-time compiler for an MSL library.
+    pub fn full_source(vendor: Vendor, msl: &str) -> Result<String, String> {
+        let body = crate::msl2c::translate(msl)?;
+        let mut s = String::with_capacity(body.len() + 65536);
+        s += if vendor == Vendor::Cuda { "#define INK_CUDA 1\n" } else { "#define INK_HIP 1\n" };
+        s += include_str!("rt/ink_rt.h");
+        s += "\n";
+        s += &body;
+        s += "\nINK_RT_END\n";
+        Ok(s)
+    }
+
+    pub fn compile_options(vendor: Vendor) -> Vec<String> {
+        let mut o: Vec<String> = match vendor {
+            Vendor::Cuda => vec!["--std=c++17".into(), "--device-as-default-execution-space".into(), "--disable-warnings".into()],
+            Vendor::Hip => vec!["-std=c++17".into(), "-O3".into(), "-w".into()],
+        };
+        if let Ok(x) = std::env::var("INK_KERNEL_FLAGS") { o.extend(x.split_whitespace().map(|s| s.to_string())); }
+        o
+    }
+
+    fn compile(&self, src: &str) -> Vec<u8> {
+        let v = self.vendor;
+        let csrc = CString::new(src).expect("kernel source contains a NUL byte");
+        let cname = CString::new("inkling_kernels").unwrap();
+        let mut prog: *mut c_void = std::ptr::null_mut();
+        check(v, "rtcCreateProgram", unsafe { (self.api.rtc_create)(&mut prog, csrc.as_ptr(), cname.as_ptr(), 0, std::ptr::null(), std::ptr::null()) });
+        let opts: Vec<CString> = Self::compile_options(v).into_iter().map(|s| CString::new(s).unwrap()).collect();
+        let optp: Vec<*const c_char> = opts.iter().map(|s| s.as_ptr()).collect();
+        let rc = unsafe { (self.api.rtc_compile)(prog, optp.len() as c_int, optp.as_ptr()) };
+        if rc != 0 {
+            let mut n = 0usize;
+            unsafe { (self.api.rtc_log_size)(prog, &mut n); }
+            let mut log = vec![0u8; n.max(1)];
+            unsafe { (self.api.rtc_log)(prog, log.as_mut_ptr() as *mut c_char); }
+            let log = String::from_utf8_lossy(&log);
+            let shown: String = log.lines().filter(|l| l.contains("error")).take(40).collect::<Vec<_>>().join("\n");
+            panic!("kernel compilation failed (error {rc}):\n{}", if shown.is_empty() { log.to_string() } else { shown });
+        }
+        let mut n = 0usize;
+        check(v, "rtcGetCodeSize", unsafe { (self.api.rtc_code_size)(prog, &mut n) });
+        let mut code = vec![0u8; n];
+        check(v, "rtcGetCode", unsafe { (self.api.rtc_code)(prog, code.as_mut_ptr() as *mut c_char) });
+        unsafe { (self.api.rtc_destroy)(&mut prog); }
+        code
+    }
+
+    /// Compile (or load from the cache) the library for `msl`; returns its id.
+    pub fn load(&self, msl: &str) -> u64 {
+        let lib = crate::msl2c::fnv1a(msl);
+        if self.mods.borrow().contains_key(&lib) { return lib; }
+        let src = Self::full_source(self.vendor, msl).unwrap_or_else(|e| panic!("kernel translation failed: {e}"));
+        // the cache key covers the translated source (translator + runtime header changes), the options and the device
+        let key = crate::msl2c::fnv1a(&format!("{src}\u{0}{:?}\u{0}{}", Self::compile_options(self.vendor), self.name));
+        let path = self.cache_path(key);
+        let mut code = path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        if code.is_empty() {
+            let t0 = std::time::Instant::now();
+            eprintln!("[inkling] compiling {} kernel library {lib:016x} ({} KiB of source); this happens once per device ...",
+                      if self.vendor == Vendor::Cuda { "CUDA" } else { "HIP" }, src.len() >> 10);
+            code = self.compile(&src);
+            eprintln!("[inkling] compiled in {:.1?}", t0.elapsed());
+            if let Some(p) = &path {
+                let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+                if std::fs::write(&tmp, &code).is_ok() { let _ = std::fs::rename(&tmp, p); }
+            }
+        }
+        if self.vendor == Vendor::Cuda && code.last() != Some(&0) { code.push(0); }      // PTX is a C string
+        let mut m: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.mod_load)(&mut m, code.as_ptr() as *const c_void) };
+        if rc != 0 {
+            if let Some(p) = &path { let _ = std::fs::remove_file(p); }
+            panic!("loading the compiled kernel library failed (error {rc})");
+        }
+        self.mods.borrow_mut().insert(lib, m);
+        lib
+    }
+
+    pub fn find(&self, lib: u64, name: &str) -> Option<u64> {
+        let m = *self.mods.borrow().get(&lib)?;
+        let c = CString::new(name).unwrap();
+        let mut f: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.mod_get_fn)(&mut f, m, c.as_ptr()) };
+        if rc != 0 || f.is_null() { None } else { Some(f as u64) }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // launches
+    // ---------------------------------------------------------------------------------------
+    fn stream_sync(&self) {
+        let rc = unsafe { (self.api.stream_sync)(self.stream) };
+        check(self.vendor, "stream synchronize (a kernel failed)", rc);
+    }
+
+    fn launch_raw(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
+        let mut arg: u64 = bind;
+        let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
+        let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+        check(self.vendor, "kernel launch", rc);
+    }
+
+    /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
+    pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], _staged: &mut Vec<Staged>) {
+        if launches.is_empty() { return; }
+        let bind_bytes = (NBUF + 2) * 8;
+        let blob_bytes = blob.len() * 8;
+        let need = (blob_bytes + launches.len() * bind_bytes + 255) & !255;
+        let (mut ring, mut size, mut used) = self.ring.get();
+        if used + need > size {
+            // the ring is in use by launches that may not have run yet: wait for them, then start again at 0
+            self.finish_pending();
+            used = 0;
+            if need > size {
+                unsafe { (self.api.free)(ring); }
+                size = need.next_power_of_two();
+                ring = self.alloc(size, BufKind::Device).0;
+            }
+        }
+        let base = ring + used as u64;
+        let mut stage: Vec<u64> = Vec::with_capacity(need / 8);
+        stage.extend_from_slice(blob);
+        let mut log = self.log.borrow_mut();
+        let seq0 = log.len() as u64;
+        for (i, l) in launches.iter().enumerate() {
+            let v = l.view();
+            for k in 0..NBUF { stage.push(if v.rel & (1 << k) != 0 { base + v.bind[k] } else { v.bind[k] }); }
+            stage.push(seq0 + i as u64);
+            stage.push(self.ctx);
+        }
+        self.h2d(base, unsafe { std::slice::from_raw_parts(stage.as_ptr() as *const u8, stage.len() * 8) });
+        self.ring.set((ring, size, used + need));
+        let mut st = self.stats.get();
+        st.staged_bytes += need as u64;
+        for (i, l) in launches.iter().enumerate() {
+            let v = l.view();
+            let bind = base + (blob_bytes + i * bind_bytes) as u64;
+            let grid = match v.grid {
+                Some(g) => g,
+                None => {
+                    // indirect: an earlier kernel wrote the grid size. Wait for it (and repair faults first).
+                    drop(log);
+                    self.finish_pending_keep_ring();
+                    log = self.log.borrow_mut();
+                    let mut g = [0u8; 12];
+                    self.d2h(v.ind, &mut g);
+                    let w = |i: usize| u32::from_le_bytes([g[i * 4], g[i * 4 + 1], g[i * 4 + 2], g[i * 4 + 3]]);
+                    (w(0), w(1), w(2))
+                }
+            };
+            if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+                // keep the log index = seq relation: record a launch that does nothing
+                log.push(LogEntry { f: 0, bind, grid: (0, 0, 0), tg: v.tg });
+                continue;
+            }
+            log.push(LogEntry { f: v.f, bind, grid, tg: v.tg });
+            self.launch_raw(v.f, bind, grid, v.tg);
+            st.launches += 1;
+        }
+        self.stats.set(st);
+    }
+
+    /// Wait for the queue. If a kernel reported a fault (a weight that is not on the device), repair it and run the
+    /// launches again from the first one that saw the fault: every later kernel returned at once, so device state is
+    /// what it was before that launch.
+    fn drain(&self) {
+        loop {
+            self.stream_sync();
+            let mut st = self.stats.get();
+            st.syncs += 1;
+            self.stats.set(st);
+            if self.fault_handler.borrow().is_none() { break; }
+            let mut head = [0u8; 8];
+            self.d2h(self.ctx, &mut head);
+            let flag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+            if flag == 0 { break; }
+            let n = (u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize).min(CTX_WORDS - 2);
+            let mut rec = vec![0u8; n * 4];
+            self.d2h(self.ctx + 8, &mut rec);
+            let recs: Vec<u32> = rec.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let ok = (self.fault_handler.borrow_mut().as_mut().unwrap())(self, &recs);
+            if !ok { panic!("a kernel needs weights that cannot be made resident (GPU memory budget too small)"); }
+            self.h2d(self.ctx, &[0u8; 8]);
+            let from = (flag - 1) as usize;
+            let log = self.log.borrow();
+            let mut st = self.stats.get();
+            st.faults += 1;
+            for e in &log[from.min(log.len())..] {
+                if e.f == 0 { continue; }
+                self.launch_raw(e.f, e.bind, e.grid, e.tg);
+                st.replayed += 1;
+            }
+            self.stats.set(st);
+        }
+    }
+
+    fn finish_pending_keep_ring(&self) { self.drain(); }
+
+    fn finish_pending(&self) {
+        self.drain();
+        self.log.borrow_mut().clear();
+        let (r, s, _) = self.ring.get();
+        self.ring.set((r, s, 0));
+    }
+
+    /// Wait until every submitted launch has run (after fault repair).
+    pub(crate) fn sync(&self, _staged: &mut Vec<Staged>) { self.finish_pending(); }
+}
