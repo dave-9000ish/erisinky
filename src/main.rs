@@ -447,7 +447,8 @@ fn apply_turbo_opts(
     if !o.turbo.is_empty() && o.turbo != "off" && o.turbo != "lossless" {
         parts.push(format!("turbo={}", o.turbo));
     }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if moe.budget > 0 { parts.push(format!("b{}(p{})", moe.budget, moe.pin_k)); }
     else if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }
     if moe.mass_pct > 0 { parts.push(format!("mass{}%", moe.mass_pct)); }
@@ -1672,7 +1673,8 @@ fn apply_batch_turbo_opts(o: &Opts, eng: &Engine) -> String {
     }
     if eng.skip_pass0.get() { parts.push("2P-P0Bridge".into()); }
     else if eng.n_pass_override.get() != engine::N_PASS { parts.push(format!("{}P", eng.n_pass_override.get())); }
-    if dn_q4 { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
+    // (the repack is not used with the expert pool of the CUDA / ROCm backend: show what is active)
+    if dn_q4 && eng.moe_down_q4_active() { parts.push(if dn_q4_wht { "dnQ4wht".into() } else { "dnQ4".into() }); }
     if eng.per_stage_moe.get().is_some() { parts.push("stage-mass".into()); }
     else {
         if moe.topk > 0 && moe.topk < 8 { parts.push(format!("tk{}", moe.topk)); }

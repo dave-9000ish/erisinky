@@ -149,6 +149,7 @@ No GPU was available in the environment where the port was written. The tests th
 | `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 12 of 12 pass |
 | `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 12 of 12 pass |
 | Real model through the CUDA driver code (mock driver, real NVRTC), weight image, 3 GiB budget | parity; 1,200 faults; logits bit-identical to the emulator run |
+| Default `run` (fast mode: DSpark + WS3P + L17-Coda) with the weight image and an 8 GiB budget (42% of the experts) | completes; coherent text |
 | HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
 | `cargo check --target aarch64-apple-darwin` (the Metal build, Rust side) | compiles |
 
