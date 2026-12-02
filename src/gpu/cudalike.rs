@@ -188,7 +188,9 @@ impl CudaDrv {
     }
 
     fn open_cuda() -> Result<CudaDrv, String> {
-        let cu = Lib::open(&["libcuda.so.1".to_string(), "libcuda.so".to_string(), "nvcuda.dll".to_string()])?;
+        let mut names = vec!["libcuda.so.1".to_string(), "libcuda.so".to_string(), "nvcuda.dll".to_string()];
+        if let Ok(p) = std::env::var("INK_CUDA") { names.insert(0, p); }
+        let cu = Lib::open(&names)?;
         let rtc = Lib::open(&nvrtc_candidates()).map_err(|e| format!("{e}. NVRTC comes with the CUDA toolkit; `pip install nvidia-cuda-nvrtc-cu12` also provides it (or set INK_NVRTC=/path/to/libnvrtc.so)"))?;
         let init: FnInit = sym!(cu, FnInit, "cuInit");
         let dev_get: FnDevGet = sym!(cu, FnDevGet, "cuDeviceGet");
@@ -377,7 +379,9 @@ impl CudaDrv {
         s += include_str!("rt/ink_rt.h");
         s += "\n";
         s += &body;
-        s += "\nINK_RT_END\n";
+        // an empty kernel whose name carries the library id (identifies a compiled module, e.g. in the kernel cache)
+        s += &format!("\nINK_KERNEL(ink_lib_{:016x})(const ink_bind_t * __b) {{}}\n", crate::msl2c::fnv1a(msl));
+        s += "INK_RT_END\n";
         Ok(s)
     }
 
@@ -510,7 +514,9 @@ impl CudaDrv {
                 None => {
                     // indirect: an earlier kernel wrote the grid size. Wait for it (and repair faults first).
                     drop(log);
+                    self.stats.set(st);
                     self.drain(fault);
+                    st = self.stats.get();
                     log = self.log.borrow_mut();
                     let mut g = [0u8; 12];
                     self.d2h(v.ind, &mut g);

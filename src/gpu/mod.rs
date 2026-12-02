@@ -150,6 +150,7 @@ unsafe impl Sync for Shared {}
 impl Shared {
     /// Wait until every committed dispatch has run.
     pub(crate) fn sync(&self) {
+        #[allow(irrefutable_let_patterns)]
         if let Drv::Cuda(d) = &self.drv {
             let mut p = self.pending.lock().unwrap();
             if !p.dirty { return; }
@@ -160,10 +161,12 @@ impl Shared {
     fn now(&self) -> f64 { self.epoch.elapsed().as_secs_f64() }
 }
 
+/// Grid of a dispatch. `Indirect`: (device address, host address or null) of 3 uint32 that a kernel writes.
 #[derive(Clone)]
+#[allow(dead_code)]
 enum Grid { Fixed(u32, u32, u32), Indirect(u64, *const u32) }
 
-struct Launch {
+pub(crate) struct Launch {
     f: Pso,
     bind: [u64; NBUF],
     /// bit i set: bind[i] is an offset into the command buffer's byte blob (setBytes data)
@@ -238,6 +241,7 @@ impl MTLCommandBuffer for CmdInner {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32 }
 impl Launch {
     pub(crate) fn view(&self) -> LaunchView<'_> {

@@ -33,7 +33,7 @@ Options and environment variables:
 | `-c N` | Context length. The K/V cache for the full context is reserved before the expert pool is sized |
 | `INK_CHUNK=N` | Prefill batch in tokens (default 1024 on CUDA / ROCm, 4096 on Apple Silicon) |
 | `INK_DEVICE=N` | GPU ordinal |
-| `INK_NVRTC=path`, `INK_HIP=path` | Explicit path of the run-time compiler / HIP runtime library |
+| `INK_CUDA=path`, `INK_NVRTC=path`, `INK_HIP=path` | Explicit path of the CUDA driver library / the run-time compiler / the HIP runtime library |
 | `INK_KERNEL_FLAGS="..."` | Extra flags for the kernel compiler |
 | `INK_NO_KERNEL_CACHE=1` | Compile the kernels on every start |
 | `INK_XPOOL_LOG=1` | Print one line per expert-pool fault |
