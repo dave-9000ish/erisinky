@@ -320,7 +320,7 @@ kernel void k_moe_gu_lora(
     const uint k = tgp.y;
     const int e = (int) A[a.sel_off + k];
     const uint i = tgp.x * GU_NSG + sg;
-    const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
+    const ulong base = INK_XW(W, (ulong(a.gu_hi) << 32 | a.gu_lo), e, a.gu_expert_bytes);
     device const uchar * wp[2] = { W + base + (ulong) i * a.gu_row_bytes, W + base + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0, 0};
     dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
@@ -376,7 +376,7 @@ kernel void k_moe_down_lora(
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_rows<DN_NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         float y = simd_sum(acc[rr]);
@@ -498,7 +498,7 @@ kernel void k_moe_sg_lora(
     const bool wact = tid < 128;
     const uint widx = tid * 16, rr = widx / HB_K, hp = (widx % HB_K) / 16;
     const uint wrow = (rr < 32) ? cb * 32 + rr : FF + cb * 32 + (rr - 32);
-    device const uchar * wr = W + (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes + (ulong) wrow * a.row_bytes;
+    device const uchar * wr = W + INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes) + (ulong) wrow * a.row_bytes;
     WHead wh; half4 wv[4];
     if (wact) { wstage(wr, a.wtype, 0, hp, wh, wv); for (int i = 0; i < 4; i++) ((threadgroup half4 *) (sa[0] + widx))[i] = wv[i]; }
     threadgroup_barrier(mem_flags::mem_threadgroup);

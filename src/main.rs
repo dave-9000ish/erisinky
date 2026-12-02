@@ -100,6 +100,8 @@ options:
   --kv-disk         keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --kv8             8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
+  --vram GB         CUDA / ROCm: GPU memory the engine may use (default: what the device has free). The dense weights
+                    stay on the GPU; the MoE experts that do not fit are loaded on demand (12 GB and 16 GB cards)
   --max-mem GB      hard cap on batch working GPU memory in GiB (default: safe auto <= 10 GiB)
   --raw             do not apply the chat template; print special tokens";
 
@@ -209,6 +211,7 @@ fn parse() -> (String, Opts) {
             "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--vram" => { let gb: f64 = v().parse().expect("--vram GB"); engine::VRAM_MIB.store((gb * 1024.0) as u64, std::sync::atomic::Ordering::Relaxed); }
             "--kv-disk" => engine::KV_DISK.store(true, std::sync::atomic::Ordering::Relaxed),
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
@@ -787,7 +790,7 @@ fn bench(o: &Opts) {
 fn kv_note(eng: &Engine, n: usize) -> String {
     let mib = |b: usize| b as f64 / 1048576.0;
     if eng.tier_on() { format!("K/V cache {:.0} MiB in memory + {:.0} MiB on disk (all in memory: {:.0} MiB)", mib(eng.mem().0), mib(eng.kv_disk_bytes(n)), mib(eng.kv_exact_bytes(n))) }
-    else { format!("K/V cache {:.0} MiB", mib(eng.mem().0)) }
+    else { format!("K/V cache {:.0} MiB{}", mib(eng.mem().0), eng.xpool_report()) }
 }
 
 /// Parity check that needs only a `.tokens` file (the repository ships `ref/haiku.tokens` and `ref/long.tokens`):
@@ -847,6 +850,8 @@ fn check_tokens(o: &Opts) {
     println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
     println!("argmax agreement with llama.cpp {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
     println!("logit bits hash {bits_hash:016x}");
+    let xr = eng.xpool_report();
+    if !xr.is_empty() { println!("{}", xr.trim_start_matches(" | ")); }
     #[cfg(all(feature = "emu", not(target_os = "macos")))]
     {
         // emulator: shuffles where some lanes of the simdgroup did not take part are undefined on a real GPU

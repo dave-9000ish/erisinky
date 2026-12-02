@@ -40,6 +40,18 @@ impl EmuDrv {
     pub fn launch(&self, f: u64, b: &Bind, grid: (u32, u32, u32), tg: u32) {
         unsafe { ink_emu_launch(f, b as *const Bind, grid.0, grid.1, grid.2, tg); }
     }
+    /// Fault records, if the last kernel reported a fault; clears the fault state.
+    pub fn take_fault(&self) -> Option<Vec<u32>> {
+        let p = self.ctx.as_ptr() as *mut u32;
+        unsafe {
+            if std::ptr::read_volatile(p) == 0 { return None; }
+            let n = (std::ptr::read_volatile(p.add(1)) as usize).min(4000);
+            let recs = (0..n).map(|i| std::ptr::read_volatile(p.add(2 + i))).collect();
+            std::ptr::write_volatile(p, 0);
+            std::ptr::write_volatile(p.add(1), 0);
+            Some(recs)
+        }
+    }
     pub fn mem(&self) -> (usize, usize) {
         let mut si: libc::sysinfo = unsafe { std::mem::zeroed() };
         unsafe { libc::sysinfo(&mut si); }
@@ -49,3 +61,8 @@ impl EmuDrv {
 
 /// (blocks run, fiber switches, shuffles with lanes that did not take part, reads from such a lane)
 pub fn stats() -> (u64, u64, u64, u64) { unsafe { (ink_emu_stat(0), ink_emu_stat(1), ink_emu_stat(2), ink_emu_stat(3)) } }
+
+impl super::RawMem for EmuDrv {
+    fn write(&self, dev: u64, src: &[u8]) { unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dev as *mut u8, src.len()); } }
+    fn read(&self, dev: u64, dst: &mut [u8]) { unsafe { std::ptr::copy_nonoverlapping(dev as *const u8, dst.as_mut_ptr(), dst.len()); } }
+}

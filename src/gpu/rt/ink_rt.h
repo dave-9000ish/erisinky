@@ -415,6 +415,54 @@ INK_FN void atomic_store_explicit(atomic_int * p, int v, memory_order) { ink_ast
 INK_FN void atomic_thread_fence(int, memory_order, ink_thread_scope) { __threadfence(); }
 
 // ------------------------------------------------------------------------------------------
+// Expert pool (see gpu/xpool.rs). A GPU with its own memory holds the dense weights and a pool of
+// MoE experts in one "weight image" W. An expert tensor has a tagged base: bit 63 set, table row
+// in bits 32..37. The image header has two tables of u32 per (row, expert):
+//   XTAB at byte 4096:              0 = not in the pool, 1 = requested, else (offset from W) >> 8
+//   XUSE at byte 4096 + 64*128*4:   set to 1 when a kernel uses the expert (for eviction)
+// and at byte 16 the (offset >> 8) of a region that is always valid to read.
+// A kernel that needs an expert that is not in the pool records the table index in the context
+// words and sets the fault flag to its launch number + 1. The host loads the expert and runs the
+// launches again from that one (gpu/cudalike.rs).
+// ------------------------------------------------------------------------------------------
+#define INK_XTAG 0x8000000000000000ull
+#define INK_XROWS 64u
+#define INK_CTX_RECORDS 4000u
+INK_FN void ink_xfault(const ink_bind_t * b, uint * tab, uint i) {
+    if (atomicCAS(tab + i, 0u, 1u) == 0u) {
+        const uint n = atomicAdd(b->ctx + 1, 1u);
+        if (n < INK_CTX_RECORDS) b->ctx[2 + n] = i; else ink_astore(tab + i, 0u);
+    }
+    ink_astore(b->ctx, (uint) b->seq + 1u);
+}
+INK_FN ulong ink_xw(const ink_bind_t * b, const uchar * W, ulong tbase, uint e, ulong ebytes) {
+    if (!(tbase & INK_XTAG)) return tbase + (ulong) e * ebytes;
+    uint * tab = (uint *) (W + 4096);
+    const uint i = ((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u + e;
+    const uint v = ink_aload(tab + i);
+    if (v >= 2u) {
+        uint * use = tab + INK_XROWS * 128u + i;
+        if (*use == 0u) *use = 1u;
+        return (ulong) v << 8;
+    }
+    ink_xfault(b, tab, i);
+    return (ulong) ((const uint *) W)[4] << 8;
+}
+INK_FN bool ink_xguard(const ink_bind_t * b, const uchar * W, ulong tbase, const float * sel, uint n) {
+    if (!(tbase & INK_XTAG)) return true;
+    uint * tab = (uint *) (W + 4096);
+    const uint r = ((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u;
+    bool ok = true;
+    for (uint k = 0; k < n; k++) {
+        const uint i = r + (uint) (int) sel[k];
+        if (ink_aload(tab + i) < 2u) { ink_xfault(b, tab, i); ok = false; }
+    }
+    return ok;
+}
+#define INK_XW(W, tbase, e, ebytes) ink_xw(__b, (const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
+#define INK_XGUARD(W, tbase, sel, n) do { if (!ink_xguard(__b, (const uchar *) (W), (tbase), (sel), (uint) (n))) return; } while (0)
+
+// ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the
 // next barrier (this is how every kernel uses it); the accumulator keeps 2 of the 64 result
 // elements in each of the 32 lanes. m(i, j) = p[i * stride + j], or p[j * stride + i] transposed.

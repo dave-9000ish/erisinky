@@ -9,7 +9,7 @@
 //!
 //! Kernel libraries are compiled once and cached on disk (`~/.cache/inkling/kernels/`).
 
-use super::{BufKind, Launch, NBUF};
+use super::{BufKind, FaultHandler, Launch, RawMem, NBUF};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
@@ -89,9 +89,6 @@ struct Api {
     rtc_destroy: FnRtcDestroy,
 }
 
-/// Staging memory of committed launches (bind blocks and setBytes data).
-pub struct Staged;
-
 struct LogEntry { f: u64, bind: u64, grid: (u32, u32, u32), tg: u32 }
 
 pub struct CudaDrv {
@@ -107,8 +104,6 @@ pub struct CudaDrv {
     ctx: u64,
     /// launches since the last sync, in order (for a replay after a fault)
     log: RefCell<Vec<LogEntry>>,
-    /// repairs a fault: gets the fault records, returns false if it cannot repair
-    pub(crate) fault_handler: RefCell<Option<Box<dyn FnMut(&CudaDrv, &[u32]) -> bool>>>,
     /// one CPU+GPU addressable allocation style: true = managed (unified) memory works on this device
     managed: bool,
     pub(crate) stats: Cell<DrvStats>,
@@ -296,7 +291,7 @@ impl CudaDrv {
     fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
-            fault_handler: RefCell::new(None), managed: true, stats: Default::default(), _libs: libs,
+            managed: true, stats: Default::default(), _libs: libs,
         };
         // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
         // so it is only a switch for the probe below)
@@ -476,7 +471,7 @@ impl CudaDrv {
     }
 
     /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
-    pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], _staged: &mut Vec<Staged>) {
+    pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) {
         if launches.is_empty() { return; }
         let bind_bytes = (NBUF + 2) * 8;
         let blob_bytes = blob.len() * 8;
@@ -484,7 +479,7 @@ impl CudaDrv {
         let (mut ring, mut size, mut used) = self.ring.get();
         if used + need > size {
             // the ring is in use by launches that may not have run yet: wait for them, then start again at 0
-            self.finish_pending();
+            self.finish_pending(fault);
             used = 0;
             if need > size {
                 unsafe { (self.api.free)(ring); }
@@ -515,7 +510,7 @@ impl CudaDrv {
                 None => {
                     // indirect: an earlier kernel wrote the grid size. Wait for it (and repair faults first).
                     drop(log);
-                    self.finish_pending_keep_ring();
+                    self.drain(fault);
                     log = self.log.borrow_mut();
                     let mut g = [0u8; 12];
                     self.d2h(v.ind, &mut g);
@@ -538,13 +533,13 @@ impl CudaDrv {
     /// Wait for the queue. If a kernel reported a fault (a weight that is not on the device), repair it and run the
     /// launches again from the first one that saw the fault: every later kernel returned at once, so device state is
     /// what it was before that launch.
-    fn drain(&self) {
+    fn drain(&self, fault: &mut Option<FaultHandler>) {
         loop {
             self.stream_sync();
             let mut st = self.stats.get();
             st.syncs += 1;
             self.stats.set(st);
-            if self.fault_handler.borrow().is_none() { break; }
+            let Some(handler) = fault.as_mut() else { break };
             let mut head = [0u8; 8];
             self.d2h(self.ctx, &mut head);
             let flag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
@@ -553,7 +548,7 @@ impl CudaDrv {
             let mut rec = vec![0u8; n * 4];
             self.d2h(self.ctx + 8, &mut rec);
             let recs: Vec<u32> = rec.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            let ok = (self.fault_handler.borrow_mut().as_mut().unwrap())(self, &recs);
+            let ok = handler(self, &recs);
             if !ok { panic!("a kernel needs weights that cannot be made resident (GPU memory budget too small)"); }
             self.h2d(self.ctx, &[0u8; 8]);
             let from = (flag - 1) as usize;
@@ -569,15 +564,18 @@ impl CudaDrv {
         }
     }
 
-    fn finish_pending_keep_ring(&self) { self.drain(); }
-
-    fn finish_pending(&self) {
-        self.drain();
+    fn finish_pending(&self, fault: &mut Option<FaultHandler>) {
+        self.drain(fault);
         self.log.borrow_mut().clear();
         let (r, s, _) = self.ring.get();
         self.ring.set((r, s, 0));
     }
 
     /// Wait until every submitted launch has run (after fault repair).
-    pub(crate) fn sync(&self, _staged: &mut Vec<Staged>) { self.finish_pending(); }
+    pub(crate) fn sync(&self, fault: &mut Option<FaultHandler>) { self.finish_pending(fault); }
+}
+
+impl RawMem for CudaDrv {
+    fn write(&self, dev: u64, src: &[u8]) { self.h2d(dev, src); }
+    fn read(&self, dev: u64, dst: &mut [u8]) { self.d2h(dev, dst); }
 }

@@ -22,6 +22,15 @@ use std::sync::{Arc, Mutex};
 pub mod cudalike;
 #[cfg(feature = "emu")]
 pub mod emu;
+pub mod xpool;
+
+/// Raw access to device memory by address, for code that runs while the device queue is stopped (the fault handler).
+pub trait RawMem {
+    fn write(&self, dev: u64, src: &[u8]);
+    fn read(&self, dev: u64, dst: &mut [u8]);
+}
+/// Repairs a fault that a kernel reported (see `xpool.rs`). Gets the fault records; returns false if it cannot.
+pub type FaultHandler = Box<dyn FnMut(&dyn RawMem, &[u32]) -> bool>;
 
 /// The Metal protocol names that engine modules import. The methods have the Metal names and meaning.
 pub trait MTLBuffer {
@@ -129,15 +138,14 @@ pub(crate) struct Shared {
     pending: Mutex<Pending>,
     epoch: std::time::Instant,
 }
+
+struct Pending {
+    /// true: launches were submitted since the last sync
+    dirty: bool,
+    fault: Option<FaultHandler>,
+}
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
-
-#[derive(Default)]
-struct Pending {
-    /// staging memory (bind blocks + setBytes data) of committed command buffers, alive until the next sync
-    staged: Vec<cudalike::Staged>,
-    dirty: bool,
-}
 
 impl Shared {
     /// Wait until every committed dispatch has run.
@@ -145,7 +153,7 @@ impl Shared {
         if let Drv::Cuda(d) = &self.drv {
             let mut p = self.pending.lock().unwrap();
             if !p.dirty { return; }
-            d.sync(&mut p.staged);
+            d.sync(&mut p.fault);
             p.dirty = false;
         }
     }
@@ -200,13 +208,20 @@ impl MTLCommandBuffer for CmdInner {
                         Grid::Indirect(_, p) => unsafe { (*p, *p.add(1), *p.add(2)) },
                     };
                     let f = l.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", l.f.name));
-                    d.launch(f, &b, (gx, gy, gz), l.tg);
+                    loop {
+                        d.launch(f, &b, (gx, gy, gz), l.tg);
+                        // a kernel reported a missing weight: repair and run this launch again (the same protocol as on a GPU)
+                        let Some(recs) = d.take_fault() else { break };
+                        let mut p = self.sh.pending.lock().unwrap();
+                        let ok = match p.fault.as_mut() { Some(h) => h(d, &recs), None => false };
+                        if !ok { panic!("kernel `{}` needs weights that cannot be made resident (GPU memory budget too small)", l.f.name); }
+                    }
                 }
                 st.t1 = self.sh.now();
             }
             Drv::Cuda(d) => {
                 let mut p = self.sh.pending.lock().unwrap();
-                d.submit(&launches, &blob, &mut p.staged);
+                d.submit(&launches, &blob, &mut p.fault);
                 p.dirty = true;
             }
         }
@@ -247,7 +262,7 @@ impl Gpu {
             if let Some(x) = s.as_ref() { return x.clone(); }
             let want = std::env::var("INK_BACKEND").unwrap_or_default().to_ascii_lowercase();
             let drv = Self::pick(&want);
-            let sh = Arc::new(Shared { drv, pending: Mutex::new(Pending::default()), epoch: std::time::Instant::now() });
+            let sh = Arc::new(Shared { drv, pending: Mutex::new(Pending { dirty: false, fault: None }), epoch: std::time::Instant::now() });
             *s = Some(sh.clone());
             sh
         })
@@ -386,7 +401,19 @@ impl Gpu {
     pub fn unified(&self) -> bool { self.sh.drv.is_emu() }
     /// wait for all committed work
     pub fn sync(&self) { self.sh.sync(); }
-    pub(crate) fn shared(&self) -> &Arc<Shared> { &self.sh }
+    /// Install (or remove) the handler that repairs kernel faults. One handler per device.
+    pub fn set_fault_handler(&self, h: Option<FaultHandler>) {
+        self.sh.sync();
+        self.sh.pending.lock().unwrap().fault = h;
+    }
+    /// (launches, syncs, faults, launches run again after a fault) since the device was opened; zeros on the emulator
+    pub fn driver_stats(&self) -> (u64, u64, u64, u64) {
+        match &self.sh.drv {
+            Drv::Cuda(d) => { let s = d.stats.get(); (s.launches, s.syncs, s.faults, s.replayed) }
+            #[cfg(feature = "emu")]
+            _ => (0, 0, 0, 0),
+        }
+    }
 }
 
 struct EncState { pso: Option<Pso>, bind: [u64; NBUF], rel: u32 }

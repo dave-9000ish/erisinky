@@ -199,7 +199,7 @@ kernel void k_moe_dir_gu_dyn(device const uchar * W [[buffer(0)]], device float 
     const uint row = tgq.y * 4u + sg;
     if (row >= FF || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const block_q4_K * wg = (device const block_q4_K *) (W + ebase + (ulong) row * a.row_bytes);
     device const block_q4_K * wu = (device const block_q4_K *) (W + ebase + (ulong) (FF + row) * a.row_bytes);
     device const half * X = (device const half *) (A + a.xh_off);
@@ -337,7 +337,7 @@ kernel void k_moe_dir_dn_dyn(device const uchar * W [[buffer(0)]], device float 
     const uint row = tgq.y * 4u + sg;
     if (row >= a.nrows || cnt == 0u) return;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * rowp = W + ebase + (ulong) row * a.row_bytes;
     device const half * X = (device const half *) (A + a.xh_off);
     device half * yd = (device half *) (A + a.out_off);
@@ -415,7 +415,7 @@ kernel void k_moe_sg2(device const uchar * W [[buffer(0)]], device float * A [[b
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA0), float>();
     for (short i = 0; i < 32; ++i) cT[i] = 0.0f;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     const uint widx0 = tid * 16u, rr0 = widx0 / HB_K, hp0 = (widx0 % HB_K) / 16u;
     const uint widx1 = (tid + 64u) * 16u, rr1 = widx1 / HB_K, hp1 = (widx1 % HB_K) / 16u;
     const uint wrow0 = a.situ ? ((rr0 < 32u) ? cb * 32u + rr0 : FF + cb * 32u + (rr0 - 32u)) : cb * HB_M + rr0;
@@ -501,7 +501,7 @@ kernel void k_moe_sg1(device const uchar * W [[buffer(0)]], device float * A [[b
     auto cT = mm.template get_destination_cooperative_tensor<decltype(tX), decltype(tA), float>();
     for (short i = 0; i < 32; ++i) cT[i] = 0.0f;
 
-    const ulong ebase = (ulong(a.w_hi) << 32 | a.w_lo) + (ulong) e * a.expert_bytes;
+    const ulong ebase = INK_XW(W, (ulong(a.w_hi) << 32 | a.w_lo), e, a.expert_bytes);
     device const uchar * wr[4];
     uint widx[4], hp[4];
     WHead wh[4];
@@ -759,7 +759,7 @@ kernel void k_moe_down_hcs(device const uchar * W [[buffer(0)]], device const uc
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        down_rows<DN_NR>(W + INK_XW(W, base, e, a.dn_expert_bytes), row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     const float y0 = simd_sum(acc[0]);
     const float y1 = simd_sum(acc[1]);
