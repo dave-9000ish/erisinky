@@ -1190,7 +1190,8 @@ fn main() {
         println!("l17 vector: built-in (override in {}/think_effort_l17.f32)", models::canonical_models_dir().display());
         return;
     }
-    if cmd != "lazytest" {
+    // (commands that need no model file must not start the 16 GiB download)
+    if !matches!(cmd.as_str(), "lazytest" | "gpu-selftest" | "dump-kernels") {
         o.model = models::ensure_base_model(if o.model_set { Some(o.model.as_str()) } else { None })
             .unwrap_or_else(|e| { eprintln!("error: {e}"); std::process::exit(1); });
     }
