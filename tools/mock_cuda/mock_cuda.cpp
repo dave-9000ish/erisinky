@@ -1,4 +1,5 @@
-// A stand-in for the NVIDIA driver library (libcuda.so.1) that runs kernels in the CPU emulator.
+// A stand-in for the NVIDIA driver library (libcuda.so.1) and for the AMD HIP runtime (libamdhip64.so)
+// that runs kernels in the CPU emulator.
 //
 // Purpose: test the CUDA driver code of this project (src/gpu/cudalike.rs: library loading, memory,
 // staging of bind blocks, launch log, indirect dispatch, fault repair and replay, the weight image)
@@ -116,5 +117,50 @@ int cuLaunchKernel(void * f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
     emu_launch((ink_kfn) f, (const ink_bind_t *) bind, gx, gy, gz, bx);
     launches++;
     return 0;
+}
+
+// ---- the same for the AMD HIP runtime (libamdhip64.so). The run-time compiler is the real libhiprtc.so:
+//   INK_BACKEND=hip INK_HIP=tools/mock_cuda/out/libmockcuda.so LD_LIBRARY_PATH=$ROCM/lib:$ROCM/lib/llvm/lib \
+//   INK_KERNEL_FLAGS=--offload-arch=gfx1100 ./target/release/inkling gpu-selftest
+// (hiprtc takes the GPU type from the device; without one the flag names it.)
+int hipInit(unsigned f) { return cuInit(f); }
+int hipSetDevice(int ordinal) { return ordinal == 0 ? 0 : 101; }
+int hipDeviceGet(int * dev, int ordinal) { return cuDeviceGet(dev, ordinal); }
+int hipDeviceGetName(char * name, int len, int) { snprintf(name, len, "Mock HIP device (CPU emulator)"); return 0; }
+int hipStreamCreateWithFlags(void ** s, unsigned) { *s = (void *) 2; return 0; }
+int hipStreamSynchronize(void *) { return 0; }
+int hipMemGetInfo(size_t * free_, size_t * total) { return cuMemGetInfo_v2(free_, total); }
+int hipMalloc(void ** p, size_t n) { return alloc((uint64_t *) p, n); }
+int hipMallocManaged(void ** p, size_t n, unsigned) { return alloc((uint64_t *) p, n); }
+int hipFree(void * p) { return cuMemFree_v2((uint64_t) p); }
+int hipMemset(void * p, int v, size_t n) { if (v != 0) memset(p, v, n); return 0; }
+int hipMemcpyHtoD(void * d, const void * s, size_t n) { memcpy(d, s, n); return 0; }
+int hipMemcpyDtoH(void * d, void * s, size_t n) { memcpy(d, s, n); return 0; }
+// The image is an ELF code object for the GPU. Its symbol names hold the entry `ink_lib_<hex>`.
+int hipModuleLoadData(void ** mod, const void * image) {
+    const unsigned char * e = (const unsigned char *) image;
+    if (memcmp(e, "\177ELF", 4) != 0 || e[4] != 2) { fprintf(stderr, "mock HIP: the module image is not a 64-bit ELF code object\n"); return 200; }
+    uint64_t shoff; uint16_t shentsize, shnum;
+    memcpy(&shoff, e + 0x28, 8); memcpy(&shentsize, e + 0x3a, 2); memcpy(&shnum, e + 0x3c, 2);
+    const size_t len = (size_t) shoff + (size_t) shentsize * shnum;
+    Module * m = new Module();
+    m->lib = 0;
+    const char * key = "ink_lib_";
+    for (size_t i = 0; i + 24 < len; i++) {
+        if (memcmp(e + i, key, 8) == 0 && isxdigit(e[i + 8])) { m->lib = strtoull((const char *) e + i + 8, nullptr, 16); break; }
+    }
+    if (!m->lib) { fprintf(stderr, "mock HIP: no ink_lib_ symbol in the code object\n"); return 200; }
+    *mod = m;
+    return 0;
+}
+int hipModuleGetFunction(void ** fn, void * mod, const char * name) {
+    Module * m = (Module *) mod;
+    ink_kfn f = emu_find(m->lib, name);
+    if (!f) { *fn = nullptr; return 500; }
+    *fn = (void *) f;
+    return 0;
+}
+int hipModuleLaunchKernel(void * f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sh, void * st, void ** params, void ** extra) {
+    return cuLaunchKernel(f, gx, gy, gz, bx, by, bz, sh, st, params, extra);
 }
 }

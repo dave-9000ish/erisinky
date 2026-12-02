@@ -142,10 +142,18 @@ No GPU was available in the environment where the port was written. The tests th
 | Shuffles with missing lanes in all emulator runs | 0 |
 | All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
 | All kernels compile with ROCm 7.2.4 clang for gfx1030, gfx1100, gfx1201 | 360 + 60 kernels |
+| `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 10 of 10 pass |
+| `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 10 of 10 pass |
+| HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
 
-Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. The
-driver code in `cudalike.rs` (library loading, memory, launches, fault replay) ran only through
-its emulator counterpart. Start with `inkling gpu-selftest` on new hardware.
+The mock driver (`tools/mock_cuda`) is a stand-in for `libcuda` / `libamdhip64` that runs each launch
+in the emulator. With it the code in `cudalike.rs` runs end to end without a GPU: library loading,
+run-time compilation with the vendor compiler, the kernel cache, staging, the launch log, indirect
+dispatch, fault repair and replay.
+
+Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. What
+the mock cannot show is how the real drivers behave (managed memory, asynchronous execution, memory
+limits). Start with `inkling gpu-selftest` on new hardware.
 
 How to repeat the tests:
 
@@ -161,6 +169,16 @@ INK_BACKEND=emu INK_WIMAGE=1 INK_VRAM=3 INK_CHUNK=256 ./target/release/inkling c
 ./target/release/inkling dump-kernels -p kernels-out
 python3 tools/nvrtc_check.py kernels-out/*.cuda.cu
 ROCM_PATH=/opt/rocm tools/hip_check.sh kernels-out/*.hip.cpp
+
+# the CUDA and HIP driver code without a GPU (mock driver + the real vendor compilers)
+tools/mock_cuda/build.sh
+RUSTFLAGS="-C link-arg=-rdynamic" cargo build --release --features emu
+INK_BACKEND=cuda INK_CUDA=tools/mock_cuda/out/libmockcuda.so ./target/release/inkling gpu-selftest
+INK_BACKEND=hip INK_HIP=tools/mock_cuda/out/libmockcuda.so LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib/llvm/lib \
+  INK_KERNEL_FLAGS=--offload-arch=gfx1100 ./target/release/inkling gpu-selftest
+
+# a real GPU
+tools/gpu_test.sh                           # or: modal run tools/modal_gpu_test.py
 ```
 
 ## Limits
