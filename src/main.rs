@@ -11,7 +11,7 @@ use std::io::{BufRead, Write};
 
 const DEFAULT_ADAPTER: &str = "/Users/eris/Documents/Programming/Projects/inkling-multistream/checkpoints/native_ms_v5_selfplay_rl_best.imsa";
 
-const USAGE: &str = "inkling - a hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini
+const USAGE: &str = "inkling - a hand-fused Metal / CUDA / ROCm inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 
