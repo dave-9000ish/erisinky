@@ -144,6 +144,7 @@ No GPU was available in the environment where the port was written. The tests th
 | All kernels compile with ROCm 7.2.4 clang for gfx1030, gfx1100, gfx1201 | 360 + 60 kernels |
 | `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 10 of 10 pass |
 | `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 10 of 10 pass |
+| Real model through the CUDA driver code (mock driver, real NVRTC), weight image, 3 GiB budget | parity; 1,200 faults; logits bit-identical to the emulator run |
 | HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
 
 The mock driver (`tools/mock_cuda`) is a stand-in for `libcuda` / `libamdhip64` that runs each launch
@@ -184,6 +185,12 @@ tools/gpu_test.sh                           # or: modal run tools/modal_gpu_test
 ## Limits
 
 - Linux only (the engine uses `mmap` and POSIX file calls).
+- Buffers that the CPU also reads (K/V cache, activation arena, conv state) are managed memory
+  (`cuMemAllocManaged` / `hipMallocManaged`). NVIDIA moves such pages to the side that uses them.
+  ROCm does the same only on GPUs and kernels with HMM support; on other AMD cards managed memory
+  stays in host memory and every kernel access crosses the bus. That is correct but slow. The fix is
+  to keep these buffers in device memory and copy explicitly at the few places where the CPU reads
+  them (`Gpu::buffer_dev`, `Gpu::read`, `Gpu::write` exist for this); it is not done yet.
 - Performance is not tuned. The tensor operations are plain dot products per thread; NVIDIA
   tensor cores and AMD matrix instructions are not used.
 - `--kv-disk` and the sparse 256K engine keep data out of the page cache with `F_NOCACHE` on
