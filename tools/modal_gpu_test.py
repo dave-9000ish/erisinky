@@ -9,6 +9,8 @@ The job uploads this checkout, builds it, downloads Inkling-2-Mini-Q4_K_M.gguf f
 into a Modal volume (kept between runs) and prints the test log. A T4 run takes about 20 minutes
 the first time (most of it is the 16.3 GiB download and the kernel compilation).
 This costs money on the Modal account: about USD 0.60 per hour for a T4.
+
+Note: this script was written without a Modal account that can start GPU jobs, so it has not run yet.
 """
 import os
 import subprocess
