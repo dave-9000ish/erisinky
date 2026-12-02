@@ -477,9 +477,14 @@ impl CudaDrv {
     /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
     pub(crate) fn submit(&self, launches: &[Launch], blob: &[u64], fault: &mut Option<FaultHandler>) {
         if launches.is_empty() { return; }
-        let bind_bytes = (NBUF + 2) * 8;
+        const MAX: u32 = super::GRID_YZ_MAX;
+        const BIND_BYTES: usize = (NBUF + 4) * 8;
+        // CUDA limits a grid to 65535 in y and z: a larger dispatch becomes several launches, each with the offset of its
+        // part in its bind block (the kernels add it to their threadgroup position)
+        let parts = |g: Option<(u32, u32, u32)>| -> (u32, u32) { match g { Some((_, gy, gz)) => (gy.div_ceil(MAX).max(1), gz.div_ceil(MAX).max(1)), None => (1, 1) } };
+        let n_binds: usize = launches.iter().map(|l| { let (py, pz) = parts(l.view().grid); (py * pz) as usize }).sum();
         let blob_bytes = blob.len() * 8;
-        let need = (blob_bytes + launches.len() * bind_bytes + 255) & !255;
+        let need = (blob_bytes + n_binds * BIND_BYTES + 255) & !255;
         let (mut ring, mut size, mut used) = self.ring.get();
         if used + need > size {
             // the ring is in use by launches that may not have run yet: wait for them, then start again at 0
@@ -496,19 +501,27 @@ impl CudaDrv {
         stage.extend_from_slice(blob);
         let mut log = self.log.borrow_mut();
         let seq0 = log.len() as u64;
-        for (i, l) in launches.iter().enumerate() {
+        let mut nb = 0u64;
+        for l in launches {
             let v = l.view();
-            for k in 0..NBUF { stage.push(if v.rel & (1 << k) != 0 { base + v.bind[k] } else { v.bind[k] }); }
-            stage.push(seq0 + i as u64);
-            stage.push(self.ctx);
+            let (py, pz) = parts(v.grid);
+            let (gy, gz) = v.grid.map_or((0, 0), |g| (g.1, g.2));
+            for cz in 0..pz { for cy in 0..py {
+                for k in 0..NBUF { stage.push(if v.rel & (1 << k) != 0 { base + v.bind[k] } else { v.bind[k] }); }
+                stage.push((cy * MAX) as u64 | ((cz * MAX) as u64) << 32);     // goy, goz
+                stage.push(gy as u64 | (gz as u64) << 32);                     // gy, gz of the whole dispatch
+                stage.push(seq0 + nb);
+                stage.push(self.ctx);
+                nb += 1;
+            } }
         }
         self.h2d(base, unsafe { std::slice::from_raw_parts(stage.as_ptr() as *const u8, stage.len() * 8) });
         self.ring.set((ring, size, used + need));
         let mut st = self.stats.get();
         st.staged_bytes += need as u64;
-        for (i, l) in launches.iter().enumerate() {
+        let mut bind = base + blob_bytes as u64;
+        for l in launches {
             let v = l.view();
-            let bind = base + (blob_bytes + i * bind_bytes) as u64;
             let grid = match v.grid {
                 Some(g) => g,
                 None => {
@@ -521,17 +534,28 @@ impl CudaDrv {
                     let mut g = [0u8; 12];
                     self.d2h(v.ind, &mut g);
                     let w = |i: usize| u32::from_le_bytes([g[i * 4], g[i * 4 + 1], g[i * 4 + 2], g[i * 4 + 3]]);
-                    (w(0), w(1), w(2))
+                    let g = (w(0), w(1), w(2));
+                    assert!(g.1 <= MAX && g.2 <= MAX, "kernel `{}`: indirect grid {:?} is larger than one launch can be", v.name, g);
+                    // the bind block was staged before the grid was known
+                    let dims = [0u32, 0, g.1, g.2];
+                    self.h2d(bind + (NBUF * 8) as u64, unsafe { std::slice::from_raw_parts(dims.as_ptr() as *const u8, 16) });
+                    g
                 }
             };
             if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
                 // keep the log index = seq relation: record a launch that does nothing
                 log.push(LogEntry { f: 0, bind, grid: (0, 0, 0), tg: v.tg });
+                bind += BIND_BYTES as u64;
                 continue;
             }
-            log.push(LogEntry { f: v.f, bind, grid, tg: v.tg });
-            self.launch_raw(v.f, bind, grid, v.tg);
-            st.launches += 1;
+            let (py, pz) = parts(Some(grid));
+            for cz in 0..pz { for cy in 0..py {
+                let part = (grid.0, (grid.1 - cy * MAX).min(MAX), (grid.2 - cz * MAX).min(MAX));
+                log.push(LogEntry { f: v.f, bind, grid: part, tg: v.tg });
+                self.launch_raw(v.f, bind, part, v.tg);
+                st.launches += 1;
+                bind += BIND_BYTES as u64;
+            } }
         }
         self.stats.set(st);
     }

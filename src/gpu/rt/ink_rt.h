@@ -20,9 +20,11 @@
 // ------------------------------------------------------------------------------------------
 // target glue
 // ------------------------------------------------------------------------------------------
-// The buffer table of one launch (Metal buffer indices 0..29), the number of the launch in the host log and the
-// context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2..] = the records.
-struct ink_bind_t { void * buf[30]; unsigned long long seq; unsigned int * ctx; };
+// What one launch gets (256 bytes): the buffer table (Metal buffer indices 0..27); the position of this launch in
+// the dispatch (CUDA limits the grid to 65535 in y and z, so the host splits a larger dispatch into several launches:
+// goy / goz are the offsets of this launch, gy / gz the size of the whole dispatch); the number of the launch in the
+// host log; and the context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2..] = the records.
+struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; };
 
 #if defined(INK_EMU)
   #include <cmath>

@@ -114,6 +114,7 @@ int cuModuleGetFunction(void ** fn, void * mod, const char * name) {
 int cuLaunchKernel(void * f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned, void *, void ** params, void **) {
     if (by != 1 || bz != 1) return 1;
     const uint64_t bind = *(const uint64_t *) params[0];
+    if (gy > 65535 || gz > 65535) return 1;      // CUDA_ERROR_INVALID_VALUE, as the real driver
     emu_launch((ink_kfn) f, (const ink_bind_t *) bind, gx, gy, gz, bx);
     launches++;
     return 0;

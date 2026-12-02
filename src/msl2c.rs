@@ -401,17 +401,17 @@ fn prologue(params: &[Param]) -> Result<String, String> {
         match p.attr.as_str() {
             "buffer" => {
                 let n: usize = p.arg.trim().parse().map_err(|_| format!("buffer index `{}`", p.arg))?;
-                if n >= 30 { return Err(format!("buffer index {n} too large")); }
+                if n >= 28 { return Err(format!("buffer index {n} too large")); }
                 if let Some(base) = ty.strip_suffix('&') {
                     s += &format!(" {ty} {} = *({} *) __b->buf[{n}];", p.name, base.trim());
                 } else {
                     s += &format!(" {ty} {} = ({ty}) __b->buf[{n}];", p.name);
                 }
             }
-            "threadgroup_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x, blockIdx.y, blockIdx.z);", p.name),
-            "threadgroups_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x, gridDim.y, gridDim.z);", p.name),
-            "thread_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y, blockIdx.z);", p.name),
-            "threads_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x * blockDim.x, gridDim.y, gridDim.z);", p.name),
+            "threadgroup_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz);", p.name),
+            "threadgroups_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x, __b->gy, __b->gz);", p.name),
+            "thread_position_in_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz);", p.name),
+            "threads_per_grid" => s += &format!(" const {ty} {} = ink_mk<{ty}>(gridDim.x * blockDim.x, __b->gy, __b->gz);", p.name),
             "thread_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) threadIdx.x;", p.name),
             "simdgroup_index_in_threadgroup" => s += &format!(" const {ty} {} = ({ty}) (threadIdx.x >> 5);", p.name),
             "thread_index_in_simdgroup" => s += &format!(" const {ty} {} = ({ty}) (threadIdx.x & 31u);", p.name),
@@ -622,7 +622,7 @@ mod tests {
         assert!(o.contains("INK_KERNEL(k_x)(const ink_bind_t * __b)"), "{o}");
         assert!(o.contains("const uchar * W = (const uchar *) __b->buf[0];"), "{o}");
         assert!(o.contains("const Args & a = *(const Args *) __b->buf[5];"), "{o}");
-        assert!(o.contains("ink_mk<uint2>(blockIdx.x, blockIdx.y, blockIdx.z)"), "{o}");
+        assert!(o.contains("ink_mk<uint2>(blockIdx.x, blockIdx.y + __b->goy, blockIdx.z + __b->goz)"), "{o}");
         assert!(o.contains("__shared__ float sh[32];"), "{o}");
         assert!(o.contains("float * q = sh;"), "{o}");
         assert!(o.contains("half(8.0f)"), "{o}");

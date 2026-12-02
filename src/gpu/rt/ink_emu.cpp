@@ -22,7 +22,7 @@
 #include <vector>
 #include <sys/mman.h>
 
-struct ink_bind_t { void * buf[30]; unsigned long long seq; unsigned int * ctx; };
+struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; };
 struct ink_emu_dim3 { unsigned x, y, z; };
 struct ink_emu_tctx { ink_emu_dim3 threadIdx, blockIdx, blockDim, gridDim; unsigned skip; };
 typedef void (*ink_kfn)(const ink_bind_t *);

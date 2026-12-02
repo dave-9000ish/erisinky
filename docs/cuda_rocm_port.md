@@ -9,7 +9,7 @@ with 12 GB to 16 GB of memory, how it works, and what was tested.
 ```sh
 cargo build --release                       # no GPU SDK is needed to build
 
-./target/release/inkling gpu-selftest       # 11 backend checks, no model file needed
+./target/release/inkling gpu-selftest       # 12 backend checks, no model file needed
 ./target/release/inkling check-tokens       # argmax parity with llama.cpp (ref/haiku.tokens)
 ./target/release/inkling run --slow -p "Write a haiku about the sea."
 ```
@@ -104,7 +104,9 @@ platforms (`crate::metal` is the Metal backend on macOS and this backend elsewhe
 
 - `cudalike.rs`: one driver for CUDA and HIP. It loads the vendor libraries with `dlopen`, so one
   binary runs on both and the build needs no SDK. A command buffer becomes a list of launches on
-  one stream; the bind blocks and `setBytes` data go to the device in one copy per commit.
+  one stream; the bind blocks and `setBytes` data go to the device in one copy per commit. CUDA
+  limits a grid to 65,535 in y and z, so a larger dispatch becomes several launches; the kernels
+  get the offset of their part.
 - Buffers from `Gpu::buffer` are CPU and GPU visible (managed memory), like Metal shared buffers.
   `Gpu::buffer_dev` gives device memory (the weight image uses it); `Gpu::read` / `Gpu::write`
   copy explicitly.
@@ -134,7 +136,7 @@ No GPU was available in the environment where the port was written. The tests th
 
 | Test | Result |
 |---|---|
-| `gpu-selftest` in the emulator | 11 of 11 pass |
+| `gpu-selftest` in the emulator | 12 of 12 pass |
 | Decode, `check-tokens --ref ref/haiku` (emulator, real `Q4_K_M` weights) | argmax parity with llama.cpp 39/39 |
 | Prefill of 40 tokens + decode (`INK_PF=40`), portable GEMM kernels | parity 21/21 |
 | Prefill of 40 tokens + decode, tensor kernels (the default path) | parity 21/21 |
@@ -143,8 +145,8 @@ No GPU was available in the environment where the port was written. The tests th
 | Shuffles with missing lanes in all emulator runs | 0 |
 | All kernels compile with NVRTC 12.9 | 360 + 60 kernels |
 | All kernels compile with ROCm 7.2.4 clang for gfx1030, gfx1100, gfx1201 | 360 + 60 kernels |
-| `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 11 of 11 pass |
-| `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 11 of 11 pass |
+| `gpu-selftest` through the CUDA driver code: mock driver library + the real NVRTC in the process | 12 of 12 pass |
+| `gpu-selftest` through the HIP driver code: mock HIP runtime + the real hiprtc (ROCm 7.2.4) in the process | 12 of 12 pass |
 | Real model through the CUDA driver code (mock driver, real NVRTC), weight image, 3 GiB budget | parity; 1,200 faults; logits bit-identical to the emulator run |
 | HIP and hiprtc function signatures compared with the ROCm 7.2.4 headers | all match |
 | `cargo check --target aarch64-apple-darwin` (the Metal build, Rust side) | compiles |

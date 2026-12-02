@@ -48,12 +48,14 @@ pub trait MTLCommandBuffer {
 }
 pub trait MTLDevice {}
 
-pub const NBUF: usize = 30;
+pub const NBUF: usize = 28;
+/// largest grid size in y and z that one launch can have (the CUDA limit)
+pub const GRID_YZ_MAX: u32 = 65535;
 
 /// `ink_bind_t`: the buffer table one kernel launch sees.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct Bind { pub buf: [u64; NBUF], pub seq: u64, pub ctx: u64 }
+pub struct Bind { pub buf: [u64; NBUF], pub goy: u32, pub goz: u32, pub gy: u32, pub gz: u32, pub seq: u64, pub ctx: u64 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BufKind {
@@ -204,12 +206,14 @@ impl MTLCommandBuffer for CmdInner {
             Drv::Emu(d) => {
                 let base = blob.as_ptr() as u64;
                 for l in &launches {
-                    let mut b = Bind { buf: l.bind, seq: 0, ctx: d.ctx_addr() };
+                    let mut b = Bind { buf: l.bind, goy: 0, goz: 0, gy: 0, gz: 0, seq: 0, ctx: d.ctx_addr() };
                     for i in 0..NBUF { if l.rel & (1 << i) != 0 { b.buf[i] = base + l.bind[i]; } }
                     let (gx, gy, gz) = match l.grid {
                         Grid::Fixed(x, y, z) => (x, y, z),
                         Grid::Indirect(_, p) => unsafe { (*p, *p.add(1), *p.add(2)) },
                     };
+                    b.gy = gy;
+                    b.gz = gz;
                     let f = l.f.f.unwrap_or_else(|| panic!("kernel `{}` is not available on this backend (Apple-only or not built)", l.f.name));
                     loop {
                         d.launch(f, &b, (gx, gy, gz), l.tg);

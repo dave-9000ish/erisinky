@@ -21,6 +21,13 @@ kernel void st_ids(device uint * O [[buffer(0)]], constant StArgs & a [[buffer(5
     O[g] = tgp.x; O[g + 1] = tgp.y; O[g + 2] = tid; O[g + 3] = (uint(sg) << 8) | lane;
 }
 
+// 1b. a grid larger than 65535 in y (CUDA splits it into several launches): out[y] = y + 1 from every threadgroup,
+//     and the kernel sees the size of the whole dispatch
+kernel void st_bigy(device uint * O [[buffer(0)]], uint2 tgp [[threadgroup_position_in_grid]], uint2 ntg [[threadgroups_per_grid]],
+                    ushort tid [[thread_index_in_threadgroup]]) {
+    if (tid == 0 && tgp.x == 0) O[tgp.y] = tgp.y + 1u + (ntg.y << 20);
+}
+
 // 2. simdgroup reductions and shuffles over values v = in[tid] (float). 8 results per thread.
 kernel void st_simd(device const float * I [[buffer(0)]], device float * O [[buffer(1)]], ushort tid [[thread_index_in_threadgroup]],
                     ushort lane [[thread_index_in_simdgroup]]) {

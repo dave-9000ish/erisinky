@@ -87,6 +87,18 @@ fn t_ids(t: &T) -> Result<String, String> {
     Ok(format!("{} threads", gx * gy * n))
 }
 
+fn t_bigy(t: &T) -> Result<String, String> {
+    let ny = 70_000usize;
+    let o = t.zeros(ny * 4);
+    t.run("st_bigy", &[(&o, 0)], None, (2, ny, 1), 32);
+    let v: Vec<u32> = t.rd(&o, ny);
+    for y in 0..ny {
+        let want = y as u32 + 1 + ((ny as u32) << 20);
+        if v[y] != want { return Err(format!("row {y}: got {:#x}, want {want:#x}", v[y])); }
+    }
+    Ok(format!("{ny} threadgroups in y"))
+}
+
 fn t_simd(t: &T) -> Result<String, String> {
     let n = 96usize;
     let inp: Vec<f32> = (0..n).map(|i| ((i * 37) % 64) as f32 * 0.25 - 4.0).collect();
@@ -320,7 +332,7 @@ pub fn run_all(gpu: &Gpu) -> Vec<(&'static str, Result<String, String>)> {
     let t = T { gpu };
     #[allow(unused_mut)]
     let mut tests: Vec<(&'static str, fn(&T) -> Result<String, String>)> = vec![
-        ("thread coordinates", t_ids), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
+        ("thread coordinates", t_ids), ("grid larger than 65535", t_bigy), ("simdgroup reductions", t_simd), ("threadgroup memory", t_tg), ("simdgroup barrier", t_sgsync), ("atomics", t_atomic),
         ("fp16", t_half), ("simdgroup matrices", t_sgm), ("tensor matmul (simdgroup)", t_mm_sg), ("tensor matmul (threadgroup)", t_mm_tg),
         ("indirect dispatch", t_indirect),
     ];
