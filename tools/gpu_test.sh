@@ -7,6 +7,10 @@
 #   MODEL=~/.inkling/models/Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf REF=ref/haiku.ff1024-healed-q2k tools/gpu_test.sh
 #                                     # a compressed model, with its own reference tokens
 #
+#   INK_TIE_TOL=0.5 MODEL=... REF=... tools/gpu_test.sh
+#                                     # a parity check also passes where the reference token is within 0.5 of the
+#                                     # best logit (near ties; see docs/q2k_batch_kernels.md). Default: exact argmax.
+#
 # Steps: build, backend self-test (no model), parity with llama.cpp on the token files in ref/
 # (decode and prefill), short benchmark. The stock model downloads on first use (16.3 GiB) to
 # ~/.inkling/models or $INKLING_MODELS_DIR. The references in ref/ are for the stock model; a compressed

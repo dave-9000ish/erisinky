@@ -73,11 +73,16 @@ token 6 and the verify path gives 30.28 for token 13.
 - Why the step at visit 24 is in the attention output. A different result for an earlier token (its keys
   and values) is the first thing to check.
 
-## Proposal for the test script
+## Tie tolerance in the token check
 
-`check-tokens` fails on any argmax difference. With a model that has near ties this reports a failure
-that is not a defect. A tolerance would help: count a position as passed when the logit of the reference
-token is within a set distance (for example 0.5) of the best logit, and print such positions as ties.
+`check-tokens` fails on any argmax difference by default. With a model that has near ties this reports a
+failure that is not a defect. `INK_TIE_TOL=x` makes a position pass when the logit of the reference token
+is within `x` of the best logit; such positions print as `TIE` and the summary counts them. `tools/gpu_test.sh`
+passes the variable through.
+
+In the emulator, `INK_TIE_TOL=0.5 INK_PF=40 check-tokens` with the Q2_K model gives 21/21 with one near tie
+(position 50, 0.23 apart) and the same logit hash as the run without the tolerance. Use the tolerance for
+the prefill check of a compressed model; keep the exact check for decode, which agrees 39/39.
 
 ## How to repeat
 

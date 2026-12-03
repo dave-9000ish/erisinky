@@ -833,7 +833,8 @@ fn check_tokens(o: &Opts) {
     eng.reset();
     eng.set_tokens(0, &toks[..n]);
     let t0 = std::time::Instant::now();
-    let (mut agree, mut total) = (0usize, 0usize);
+    let (mut agree, mut total, mut ties) = (0usize, 0usize, 0usize);
+    let tie_tol: f32 = if ref_write.is_some() { 0.0 } else { std::env::var("INK_TIE_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0) };
     let mut bits_hash = 0xcbf29ce484222325u64;
     let mut out = Vec::new();
     for pos in 0..n {
@@ -867,12 +868,17 @@ fn check_tokens(o: &Opts) {
             toks[pos + 1] = am;
             eng.set_tokens(pos + 1, &toks[pos + 1..pos + 2]);
         }
-        let ok = am == toks[pos + 1];
+        let exact = am == toks[pos + 1];
+        // INK_TIE_TOL=x: a position also passes when the logit of the reference token is within x of the best logit.
+        // The batch paths keep 16-bit intermediate values, so they can exchange two tokens that are almost equal.
+        let tie = !exact && tie_tol > 0.0 && v1 - lg[toks[pos + 1] as usize] <= tie_tol;
+        let ok = exact || tie;
         if ok { agree += 1; }
+        if tie { ties += 1; }
         out.extend_from_slice(&tk.decode_bytes(am));
-        if !ok || !o.quiet {
-            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {} | top-1 {v1:.3}, next {:6} {:.3}, margin {:.3}", toks[pos + 1], if ok { "OK" } else { "XX" },
-                     next.0, next.1, v1 - next.1);
+        if !exact || !o.quiet {
+            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {} | top-1 {v1:.3}, next {:6} {:.3}, margin {:.3}", toks[pos + 1],
+                     if exact { "OK" } else if tie { "TIE" } else { "XX" }, next.0, next.1, v1 - next.1);
         }
     }
     println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
@@ -882,6 +888,7 @@ fn check_tokens(o: &Opts) {
         println!("wrote {n} tokens to {p} ({total} generated)");
     }
     println!("argmax agreement with the reference {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
+    if ties > 0 { println!("{ties} of these are near ties: the reference token is within {tie_tol} of the best logit (INK_TIE_TOL)"); }
     println!("logit bits hash {bits_hash:016x}");
     let xr = eng.xpool_report();
     if !xr.is_empty() { println!("{}", xr.trim_start_matches(" | ")); }
