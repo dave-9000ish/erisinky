@@ -859,6 +859,9 @@ fn check_tokens(o: &Opts) {
         for x in lg { bits_hash = (bits_hash ^ x.to_bits() as u64).wrapping_mul(0x100000001b3); }
         if pos < start || pos + 1 >= n { continue; }
         let am = lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
+        // the best logit and the next one: a small margin means that rounding can change the argmax
+        let (v1, next) = (lg[am as usize], lg.iter().enumerate().filter(|&(i, _)| i as u32 != am)
+            .fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }));
         total += 1;
         if ref_write.is_some() {
             toks[pos + 1] = am;
@@ -868,7 +871,8 @@ fn check_tokens(o: &Opts) {
         if ok { agree += 1; }
         out.extend_from_slice(&tk.decode_bytes(am));
         if !ok || !o.quiet {
-            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {}", toks[pos + 1], if ok { "OK" } else { "XX" });
+            println!("pos {pos:4} argmax {am:6} llama.cpp {:6} {} | top-1 {v1:.3}, next {:6} {:.3}, margin {:.3}", toks[pos + 1], if ok { "OK" } else { "XX" },
+                     next.0, next.1, v1 - next.1);
         }
     }
     println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
