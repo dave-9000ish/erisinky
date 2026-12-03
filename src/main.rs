@@ -902,6 +902,42 @@ fn check_verify_tokens(o: &Opts) {
     let vt: usize = std::env::var("INK_VT").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8);
     eng.reserve(n.max(64).div_ceil(64) * 64, false);
     let top1 = |lg: &[f32]| lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
+    if let Ok(list) = std::env::var("INK_VDBG_STOP") {
+        // dev: token 0 through the first N layer visits, single-token decode against a 1-token prefill, for each N
+        // of the list. Prints the relative L2 difference and the largest difference of the two residual vectors.
+        let diff = |a: &[f32], b: &[f32]| {
+            let (mut d2, mut a2, mut mx, mut amax) = (0f64, 0f64, 0f64, 0f64);
+            for (x, y) in a.iter().zip(b) {
+                let d = (*x - *y) as f64;
+                d2 += d * d; a2 += (*x as f64) * (*x as f64); mx = mx.max(d.abs()); amax = amax.max((*x as f64).abs());
+            }
+            ((d2 / a2.max(1e-30)).sqrt(), mx, amax)
+        };
+        // INK_VDBG_T: number of tokens (default 1); the vectors compared are those of the last token
+        let t: usize = std::env::var("INK_VDBG_T").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, toks.len());
+        eng.reserve(t.max(64).div_ceil(64) * 64, false);
+        for n in list.split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
+            eng.reset();
+            eng.set_tokens(0, &toks[..t]);
+            eng.stop.set(n);
+            for pos in 0..t {
+                let cb = eng.gpu.cmd(); eng.encode_step(&cb, pos, false, false); cb.commit(); cb.waitUntilCompleted();
+            }
+            let d_out = eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E).to_vec();
+            let d_mid = eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E).to_vec();
+            eng.reset();
+            eng.prepare(t, t);
+            eng.set_tokens(0, &toks[..t]);
+            eng.stop.set(n);
+            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
+            eng.stop.set(usize::MAX);
+            let (p_out, p_mid) = (eng.batch_vec(eng.last_out.get(), t - 1), eng.batch_vec(eng.last_mid.get(), t - 1));
+            let (ro, mo, ao) = diff(&d_out, &p_out);
+            let (rm, mm, am) = diff(&d_mid, &p_mid);
+            println!("tokens {t:3} visits {n:3}: after attention rel {rm:.5} max diff {mm:.5} (max |x| {am:.2}) | after FFN rel {ro:.5} max diff {mo:.5} (max |x| {ao:.2})");
+        }
+        return;
+    }
     if let Ok(v) = std::env::var("INK_VDBG") {
         // dev: layer 0 of token 0 only, decode vs verify (INK_VDBG=verify) or vs a 1-token prefill (INK_VDBG=prefill)
         let st = |name: &str, x: &[f32]| {

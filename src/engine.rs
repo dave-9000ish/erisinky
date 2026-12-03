@@ -3009,6 +3009,12 @@ impl Engine {
              ("acth(h)", h(b.acth, TOPK * FF)), ("ffn_y", f(b.ffn_y, E)), ("vec0", f(b.vec(0), E)), ("vec1", f(b.vec(1), E)), ("vec2", f(b.vec(2), E))]
     }
 
+    /// dev: row `row` of batch residual vector `i` (the batch counterpart of `arena(Arena::vec(i), E)`).
+    pub fn batch_vec(&self, i: usize, row: usize) -> Vec<f32> {
+        let base = self.act.borrow().contents().as_ptr() as *const f32;
+        unsafe { std::slice::from_raw_parts(base.add(self.ba.get().vec(i) as usize + row * E), E) }.to_vec()
+    }
+
     /// One-line summary of the expert pool (empty on Apple Silicon and when the file is one buffer).
     pub fn xpool_report(&self) -> String {
         #[cfg(not(target_os = "macos"))]
@@ -3796,6 +3802,12 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
+        // dev (`stop`): run only the first `stop` layer visits, as `layer` does for decode
+        if self.done.get() >= self.stop.get() {
+            if ip % self.geom.block_size == 0 { blocks.push(cur); }
+            return cur;
+        }
+        self.done.set(self.done.get() + 1);
         let l = &self.layers[ip];
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
@@ -4078,6 +4090,7 @@ impl Engine {
         self.go(e, C_FFNPOST, "k_postconv_b", &cv, (E / 256, n, 1), 256);
         let su = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
         self.go(e, C_FFNPOST, "k_state_upd", &su, (E / 256, 1, 1), 256);
+        self.last_out.set(out); self.last_mid.set(mid);
         out
     }
 
