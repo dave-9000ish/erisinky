@@ -37,6 +37,7 @@ Options and environment variables:
 | `INK_KERNEL_FLAGS="..."` | Extra flags for the kernel compiler |
 | `INK_NO_KERNEL_CACHE=1` | Compile the kernels on every start |
 | `INK_XPOOL_LOG=1` | Print one line per expert-pool fault |
+| `INK_GPU_DEBUG=1` | Wait after every kernel launch and check every bound buffer first. A kernel that fails is named with its buffers (slow; for driver problems) |
 
 ## Cards with 12 GB to 16 GB
 
@@ -107,6 +108,12 @@ platforms (`crate::metal` is the Metal backend on macOS and this backend elsewhe
   one stream; the bind blocks and `setBytes` data go to the device in one copy per commit. CUDA
   limits a grid to 65,535 in y and z, so a larger dispatch becomes several launches; the kernels
   get the offset of their part.
+- Every host-to-device copy runs in the stream (`cuMemcpyHtoDAsync` / `hipMemcpyHtoDAsync`). A plain
+  `cuMemcpyHtoD` may return before the data is on the device, and it is not ordered with a
+  non-blocking stream: on a Tesla T4 the first kernel of a model run started before its bind block
+  had arrived and read zero addresses (CUDA error 700). The staging data goes through a
+  page-locked host copy of the staging ring, so the stream copy does not wait for kernels that
+  still run. A zero fill of a new buffer waits for the device for the same reason.
 - Buffers from `Gpu::buffer` are CPU and GPU visible (managed memory), like Metal shared buffers.
   `Gpu::buffer_dev` gives device memory (the weight image uses it); `Gpu::read` / `Gpu::write`
   copy explicitly.
