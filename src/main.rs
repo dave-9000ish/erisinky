@@ -929,6 +929,7 @@ fn check_verify_tokens(o: &Opts) {
             }
             let d_out = eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E).to_vec();
             let d_mid = eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E).to_vec();
+            let d_sel = eng.decode_sel(n.clamp(1, 48) - 1);
             eng.reset();
             eng.prepare(t, t);
             eng.set_tokens(0, &toks[..t]);
@@ -944,6 +945,15 @@ fn check_verify_tokens(o: &Opts) {
             let (ro, mo, ao) = diff(&d_out, &p_out);
             let (rm, mm, am) = diff(&d_mid, &p_mid);
             println!("tokens {t:3} visits {n:3}: after attention rel {rm:.5} max diff {mm:.5} (max |x| {am:.2}) | after FFN rel {ro:.5} max diff {mo:.5} (max |x| {ao:.2})");
+            if std::env::var("INK_VDBG_PATH").as_deref() != Ok("verify") && n >= 1 && n <= 48 {
+                // the experts that the last layer visit selected for the last token, in decode and in the prefill
+                let (ds, ps) = (d_sel, eng.batch_sel(t - 1));
+                let ids = |v: &[f32]| { let mut x: Vec<u32> = v[..8].iter().map(|f| *f as u32).collect(); x.sort(); x };
+                let (di, pi) = (ids(&ds), ids(&ps));
+                let wmin = |v: &[f32]| v[8..16].iter().cloned().fold(f32::MAX, f32::min);
+                println!("    experts {}: decode {:?} (smallest weight {:.4}) prefill {:?} (smallest weight {:.4})",
+                         if di == pi { "same" } else { "DIFFERENT" }, di, wmin(&ds), pi, wmin(&ps));
+            }
         }
         return;
     }

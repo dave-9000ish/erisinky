@@ -3015,6 +3015,14 @@ impl Engine {
         unsafe { std::slice::from_raw_parts(base.add(self.ba.get().vec(i) as usize + row * E), E) }.to_vec()
     }
 
+    /// dev: the expert selection of batch row `row` in the last layer visit that ran (8 expert ids, then 8 weights).
+    pub fn batch_sel(&self, row: usize) -> Vec<f32> {
+        let base = self.act.borrow().contents().as_ptr() as *const f32;
+        unsafe { std::slice::from_raw_parts(base.add(self.ba.get().sel as usize + row * 16), 16) }.to_vec()
+    }
+    /// dev: the expert selection of decode in layer visit `visit` of the last step (8 expert ids, then 8 weights).
+    pub fn decode_sel(&self, visit: usize) -> Vec<f32> { self.arena(self.ar.sel_log + (visit * 16) as u32, 16).to_vec() }
+
     /// One-line summary of the expert pool (empty on Apple Silicon and when the file is one buffer).
     pub fn xpool_report(&self) -> String {
         #[cfg(not(target_os = "macos"))]
