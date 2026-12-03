@@ -4478,10 +4478,11 @@ impl Engine {
         pinned: &[usize], vb: &DenseVerifyBuf,
     ) -> usize {
         let l = &self.layers[ip];
-        if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 {
+        if (self.skip_visit_mask.get() & (1u64 << slot)) != 0 || self.done.get() >= self.stop.get() {
             if ip % self.geom.block_size == 0 { blocks.push(cur); }
             return cur;
         }
+        self.done.set(self.done.get() + 1);       // dev (`stop`): only the first `stop` layer visits run
         let b = self.ba.get();
         let vo = |i: usize| b.vec(i);
         let ctl = msg.map(|_| &self.loops[ip - self.geom.loop_start]);
@@ -4707,6 +4708,7 @@ impl Engine {
                 self.go(e, C_OMIX, "k_buf_copy_f32", &bc, ((n_f32 as usize).div_ceil(256), 1, 1), 256);
             }
         }
+        self.last_out.set(out); self.last_mid.set(mid);
         out
     }
 }

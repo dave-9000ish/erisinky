@@ -933,7 +933,12 @@ fn check_verify_tokens(o: &Opts) {
             eng.prepare(t, t);
             eng.set_tokens(0, &toks[..t]);
             eng.stop.set(n);
-            let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
+            // INK_VDBG_PATH=verify: the speculative verify path (at most 8 tokens) in place of the prefill path
+            if std::env::var("INK_VDBG_PATH").as_deref() == Ok("verify") {
+                let _ = eng.verify_tokens_dense(0, &toks[..t], false);
+            } else {
+                let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
+            }
             eng.stop.set(usize::MAX);
             let (p_out, p_mid) = (eng.batch_vec(eng.last_out.get(), t - 1), eng.batch_vec(eng.last_mid.get(), t - 1));
             let (ro, mo, ao) = diff(&d_out, &p_out);
