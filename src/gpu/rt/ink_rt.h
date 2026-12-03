@@ -623,6 +623,11 @@ template <int M, int N, int K, bool TL, bool TR, bool RP, int MODE, class EX> st
     }
     template <class TA, class EA, class KA, class TB, class EB, class KB, class V>
     INK_FN void run(const tensor<TA, EA, KA> & l, const tensor<TB, EB, KB> & r, ink_coop<V, M, N, EX::threads> & c) const {
+#ifdef INK_MATMUL_NOP
+        // timing experiment only (wrong results): INK_KERNEL_FLAGS=-DINK_MATMUL_NOP shows what a kernel costs
+        // without its multiply (weight staging, barriers, epilogue)
+        return;
+#endif
         // extents that exist: tokens / rows past the end of a tensor are not read
         const int lm = TL ? l.n0 : l.n1, lk = TL ? l.n1 : l.n0;
         const int rn = TR ? r.n1 : r.n0, rk = TR ? r.n0 : r.n1;
