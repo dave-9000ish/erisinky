@@ -1,0 +1,35 @@
+[inkling] loaded Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf (7.7 GiB mapped, 75.6 MiB params, 24L/3p/128E/FF=1024, exps=Q2_K/Q2_K, metal=4.0, acc_w=4) in 264.96ms
+pos    0 decode argmax     12 (31.3585) verify argmax     12 (31.3639) OK
+pos    1 decode argmax    198 (35.5933) verify argmax    198 (35.5990) OK
+pos    2 decode argmax    279 (26.8908) verify argmax    279 (26.9026) OK
+pos    3 decode argmax 157290 (18.4585) verify argmax 157290 (18.4601) OK
+pos    4 decode argmax     25 (11.5567) verify argmax     25 (11.5654) OK
+pos    5 decode argmax 149884 (16.1480) verify argmax 149884 (16.1610) OK
+pos    6 decode argmax 150896 (28.4556) verify argmax 150896 (28.4587) OK
+pos    7 decode argmax     16 (29.1819) verify argmax     16 (29.1615) OK
+pos    8 decode argmax     13 (51.3152) verify argmax     13 (51.3181) OK
+pos    9 decode argmax 200001 (24.2075) verify argmax 200001 (23.8331) OK
+pos   10 decode argmax 200008 (-1.3840) verify argmax 200008 (-1.7136) OK
+pos   11 decode argmax    371 (25.3193) verify argmax    371 (24.6717) OK
+pos   12 decode argmax 149878 (42.6667) verify argmax 149878 (42.4941) OK
+pos   13 decode argmax 150921 (24.8104) verify argmax 150921 (25.1164) OK
+pos   14 decode argmax     18 (15.0966) verify argmax     18 (14.7943) OK
+pos   15 decode argmax 149887 (25.5460) verify argmax 149887 (25.2789) OK
+pos   16 decode argmax 149876 (32.1188) verify argmax 149876 (31.0711) OK
+pos   17 decode argmax    220 (25.0908) verify argmax    220 (24.9844) OK
+pos   18 decode argmax      6 (30.0717) verify argmax     13 (30.2753) XX
+pos   19 decode argmax 200008 (17.1212) verify argmax 200008 (18.4730) OK
+pos   20 decode argmax 200001 (38.8945) verify argmax 200001 (38.1243) OK
+pos   21 decode argmax 200008 (40.3117) verify argmax 200008 (40.9380) OK
+pos   22 decode argmax    371 (58.2187) verify argmax    371 (58.0624) OK
+pos   23 decode argmax 150409 (48.8070) verify argmax 150409 (48.3969) OK
+pos   24 decode argmax 159306 (54.4504) verify argmax 159306 (54.5465) OK
+pos   25 decode argmax 149878 (80.2749) verify argmax 149878 (79.4108) OK
+pos   26 decode argmax    220 (66.6136) verify argmax    220 (66.9357) OK
+pos   27 decode argmax  57833 (47.9517) verify argmax  57833 (48.2353) OK
+pos   28 decode argmax 150081 (62.4744) verify argmax 150081 (62.5498) OK
+pos   29 decode argmax 149876 (75.9306) verify argmax 149876 (76.2491) OK
+pos   30 decode argmax 168603 (45.8245) verify argmax 168603 (45.7635) OK
+pos   31 decode argmax     13 (86.3616) verify argmax     13 (86.3274) OK
+verify (batches of 8) vs decode: argmax agreement 31/32, largest top-1 logit difference 1.35178
+emulator: 9077378 blocks, 13616711968 fiber switches, 0 shuffles with missing lanes, 0 reads from a missing lane

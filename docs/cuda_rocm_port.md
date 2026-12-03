@@ -139,7 +139,40 @@ outputs, so they can run again safely.
 
 ## Tests
 
-No GPU was available in the environment where the port was written. The tests that ran:
+### Real GPU: NVIDIA Tesla T4 (16 GB), CUDA
+
+Model: `Inkling-2-Mini-FF1024-Healed-imatrix-Q2_K.gguf` (7.74 GiB) from
+`jakemannix/Inkling-2-Mini-Compressed-GGUF`. Driver 620.73.04, 14.6 GiB free. The dense weights take
+1.09 GiB, the expert pool 6.67 GiB (all 3,072 experts), the reserve 1.23 GiB: about 9 GiB in total,
+so this model is fully resident on a 12 GB card.
+
+| Test | Result |
+|---|---|
+| `gpu-selftest` | 12 of 12 pass |
+| Accumulator tests (`cargo test`) | 2 of 2 pass |
+| Decode, 61 tokens, cold pool | 4.8 s; 1,156 faults repaired; logit hash `8403c064a3b8860a` |
+| Same decode with `--vram 6` (pool 3.68 GiB, 55% of the experts, 613 evictions) | same logit hash |
+| Prefill of 40 tokens + decode (`INK_PF=40`) | completes; 19/21 agreement with the stock-model reference (a different model) |
+| Speculative verify path against decode (`INK_VT=8`, 32 positions) | argmax 32/32 |
+| `run --slow` / `run` (fast mode) | 19.7 / 18.9 tokens/s, coherent text |
+| `bench`, exact path, 2,394-token prompt | prefill 53 tokens/s, decode 28.4 tokens/s |
+| `bench --fast` | prefill 36 tokens/s, decode 25.5 tokens/s |
+
+The first 24 tokens of `run --slow` are the same text on the T4 and in the emulator. The emulator gives
+31/32 in the verify test where the T4 gives 32/32: at position 18 the two best tokens are 0.2 apart
+in the emulator, and the verify path and the decode path differ by up to 1.4 per logit (different
+kernels, different order of the sums). This explanation is not confirmed: the per-position output of
+the T4 was not compared yet (`docs/HANDOFF.md`).
+
+Where the time goes on the T4, and where to tune: [`cuda_tuning.md`](cuda_tuning.md).
+
+Not run on the T4 yet: the complete `tools/gpu_test.sh` with the compressed model reference
+(`MODEL=... REF=ref/haiku.ff1024-healed-q2k`), the Q3_K model with `--vram 12`, and the stock `Q4_K_M`
+model with a 12 GB budget. Two jobs for these were started; their results are not read.
+
+### Emulator, compilers and mock drivers
+
+These tests ran before a GPU was available:
 
 | Test | Result |
 |---|---|
@@ -165,7 +198,8 @@ in the emulator. With it the code in `cudalike.rs` runs end to end without a GPU
 run-time compilation with the vendor compiler, the kernel cache, staging, the launch log, indirect
 dispatch, fault repair and replay.
 
-Not tested: a run on a real NVIDIA GPU, a run on a real AMD GPU, and performance on either. The
+Not tested: a run on a real AMD GPU (the HIP path is compile-tested with ROCm 7.2.4 and run against a
+mock runtime only), and the stock model on a real NVIDIA GPU. The
 changed Metal sources (the `INK_XW` macro, the new `selftest.metal`) were not compiled on a Mac. What
 the mock cannot show is how the real drivers behave (managed memory, asynchronous execution, memory
 limits). Start with `inkling gpu-selftest` on new hardware.

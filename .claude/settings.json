@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__Hugging_Face",
+      "mcp__Hugging_Face__*"
+    ]
+  }
+}
