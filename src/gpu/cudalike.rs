@@ -102,6 +102,12 @@ pub struct CudaDrv {
     names: RefCell<HashMap<u64, String>>,
     /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
     debug: bool,
+    /// debug mode: live allocations (address -> (bytes, CPU-visible)), allocations the probe kernel has read, the
+    /// description of the launch that runs now
+    allocs: RefCell<std::collections::BTreeMap<u64, (usize, bool)>>,
+    probed: RefCell<std::collections::HashSet<u64>>,
+    dbg_note: RefCell<String>,
+    probe_out: Cell<u64>,
     /// staging ring in device memory: (address, size, used since the last sync)
     ring: Cell<(u64, usize, usize)>,
     /// context words (fault flag and fault records), device memory
@@ -297,6 +303,7 @@ impl CudaDrv {
     fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
+            allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs,
         };
@@ -337,6 +344,7 @@ impl CudaDrv {
                 let rc = unsafe { (self.api.alloc_managed)(&mut p, len, 1) };
                 if rc != 0 { panic!("cannot allocate {} MiB of CPU+GPU shared memory (error {rc}){}", len >> 20, hint(self.vendor, rc)); }
                 self.zero(p, len);
+                if self.debug { self.allocs.borrow_mut().insert(p, (len, true)); }
                 (p, p as *mut u8)
             }
             _ => {
@@ -346,12 +354,14 @@ impl CudaDrv {
                     panic!("cannot allocate {} MiB of GPU memory (error {rc}; {} MiB free of {} MiB). Lower --vram, -c or INK_CHUNK.", len >> 20, free >> 20, total >> 20);
                 }
                 self.zero(p, len);
+                if self.debug { self.allocs.borrow_mut().insert(p, (len, false)); }
                 (p, std::ptr::null_mut())
             }
         }
     }
 
     pub fn free(&self, dev: u64, _host: *mut u8, _len: usize, _kind: BufKind) {
+        self.forget(dev);
         unsafe { (self.api.free)(dev); }
     }
 
@@ -386,6 +396,8 @@ impl CudaDrv {
         s += &body;
         // an empty kernel whose name carries the library id (identifies a compiled module, e.g. in the kernel cache)
         s += &format!("\nINK_KERNEL(ink_lib_{:016x})(const ink_bind_t * __b) {{}}\n", crate::msl2c::fnv1a(msl));
+        // debug mode (INK_GPU_DEBUG=1) reads the first and the last byte of a buffer with this kernel
+        s += "INK_KERNEL(ink_probe)(const unsigned char * p, unsigned long long n, unsigned int * out) { out[0] = (unsigned int) p[0] + (unsigned int) p[n - 1]; }\n";
         s += "INK_RT_END\n";
         Ok(s)
     }
@@ -474,7 +486,55 @@ impl CudaDrv {
         check(self.vendor, "stream synchronize (a kernel failed)", rc);
     }
 
+    fn forget(&self, dev: u64) {
+        if self.debug { self.allocs.borrow_mut().remove(&dev); self.probed.borrow_mut().remove(&dev); }
+    }
+
+    /// Debug mode, before a launch: check that every bound address is in a live allocation, let the device read the
+    /// first and the last byte of each allocation (once), and keep a description of the launch for the error message.
+    fn debug_check(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
+        let name = self.names.borrow().get(&f).cloned().unwrap_or_else(|| "?".into());
+        let mut b = vec![0u8; (NBUF + 4) * 8];
+        self.d2h(bind, &mut b);
+        let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut note = format!("kernel `{name}` grid {grid:?}, {tg} threads per group, launch {} | ctx {:#x}", w[NBUF + 2], w[NBUF + 3]);
+        let probe = self.mods.borrow().values().find_map(|&m| {
+            let mut pf: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe { (self.api.mod_get_fn)(&mut pf, m, c"ink_probe".as_ptr()) };
+            (rc == 0 && !pf.is_null()).then_some(pf)
+        });
+        if self.probe_out.get() == 0 {
+            let mut p: u64 = 0;
+            check(self.vendor, "allocate", unsafe { (self.api.alloc)(&mut p, 64) });
+            self.probe_out.set(p);
+        }
+        for k in 0..NBUF {
+            let a = w[k];
+            if a == 0 { continue; }
+            let hit = self.allocs.borrow().range(..=a).next_back().map(|(&base, &(len, shared))| (base, len, shared)).filter(|&(base, len, _)| a < base + len as u64);
+            let Some((base, len, shared)) = hit else {
+                panic!("{note}\nbuffer {k}: address {a:#x} is not in a live allocation (freed buffer or wrong address)");
+            };
+            let mut head = [0u8; 32];
+            let nh = head.len().min(len - (a - base) as usize);
+            self.d2h(a, &mut head[..nh]);
+            let words: Vec<u32> = head.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            note += &format!("\n  buffer {k}: {a:#x} = {} allocation {base:#x} + {} of {} bytes, starts {:x?}", if shared { "shared" } else { "device" }, a - base, len, words);
+            if let Some(pf) = probe {
+                if self.probed.borrow_mut().insert(base) {
+                    let (mut p0, mut p1, mut p2) = (base, len as u64, self.probe_out.get());
+                    let mut params: [*mut c_void; 3] = [&mut p0 as *mut u64 as *mut c_void, &mut p1 as *mut u64 as *mut c_void, &mut p2 as *mut u64 as *mut c_void];
+                    let rc = unsafe { (self.api.launch)(pf, 1, 1, 1, 1, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+                    let rc = if rc != 0 { rc } else { unsafe { (self.api.stream_sync)(self.stream) } };
+                    if rc != 0 { panic!("{note}\nthe device cannot read buffer {k} (error {rc}{})", hint(self.vendor, rc)); }
+                }
+            }
+        }
+        *self.dbg_note.borrow_mut() = note;
+    }
+
     fn launch_raw(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
+        if self.debug { self.debug_check(f, bind, grid, tg); }
         let mut arg: u64 = bind;
         let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
         let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
@@ -483,11 +543,8 @@ impl CudaDrv {
             let rc2 = if rc == 0 { unsafe { (self.api.stream_sync)(self.stream) } } else { 0 };
             if rc != 0 || rc2 != 0 {
                 let name = self.names.borrow().get(&f).cloned().unwrap_or_else(|| "?".into());
-                let mut b = vec![0u8; (NBUF + 4) * 8];
-                let _ = unsafe { (self.api.d2h)(b.as_mut_ptr() as *mut c_void, bind, b.len()) };
-                let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-                panic!("kernel `{name}` failed: {} error {}{} | grid {:?}, {tg} threads per group | buffers {:x?}",
-                       if rc != 0 { "launch" } else { "run" }, if rc != 0 { rc } else { rc2 }, hint(self.vendor, if rc != 0 { rc } else { rc2 }), grid, &w[..14]);
+                panic!("kernel `{name}` failed: {} error {}{} | grid {:?}, {tg} threads per group\n{}",
+                       if rc != 0 { "launch" } else { "run" }, if rc != 0 { rc } else { rc2 }, hint(self.vendor, if rc != 0 { rc } else { rc2 }), grid, self.dbg_note.borrow());
             }
         }
     }
@@ -509,6 +566,7 @@ impl CudaDrv {
             self.finish_pending(fault);
             used = 0;
             if need > size {
+                self.forget(ring);
                 unsafe { (self.api.free)(ring); }
                 size = need.next_power_of_two();
                 ring = self.alloc(size, BufKind::Device).0;
