@@ -142,6 +142,8 @@ impl Gpu {
     pub fn has_kernel(&self, name: &str) -> bool { self.lib.newFunctionWithName(&NSString::from_str(name)).is_some() }
     /// wait for all committed work (Metal: callers wait on their command buffers)
     pub fn sync(&self) {}
+    /// per-kernel timing of the CUDA / ROCm driver; nothing to do on Metal (use Instruments)
+    pub fn prof_mark(&self, _label: &str) {}
 }
 
 /// true if the command buffer ran to completion without an error (call after `waitUntilCompleted`)

@@ -747,9 +747,11 @@ fn bench(o: &Opts) {
                 let _ = dspark::generate_spec_dense(&eng, &mut ds, None, toks.len().min(64), f_w, 8, eff_k, temp, o.top_p, o.top_k, &mut rng, |t| t != tk.eos);
                 // timed pass
                 if use_dn_q4 { eng.set_moe_down_q4(false); }
+                eng.gpu.prof_mark("");
                 let t_pf = std::time::Instant::now();
                 let first = dspark::prefill_dense_with_dspark(&eng, &mut ds, &toks, temp, o.top_p, o.top_k, &mut rng);
                 let pf_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+                eng.gpu.prof_mark("prefill with the drafter");
                 if use_dn_q4 { eng.set_moe_down_q4(true); }
                 let sam_k = if eff_k == 0 { dspark::DS_MAX_SPEC } else { eff_k };
                 let mut sam = spec::DualSamDrafter::new(6, sam_k);
@@ -760,6 +762,7 @@ fn bench(o: &Opts) {
                     toks.len(), first, n, eff_k, temp, o.top_p, o.top_k, &mut rng,
                     |t| t != tk.eos,
                 );
+                eng.gpu.prof_mark("speculative decode");
                 let ns = st.steps.max(1) as f64;
                 println!(
                     "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | spec({tag}) decode {:4} tok: {:8.1} ms  {:6.2} tok/s | E[L]={:.2} (acc {:.1}%, K={}, draft {:.1}ms, ver {:.1}ms, ing {:.1}ms, sam={})",
@@ -781,8 +784,11 @@ fn bench(o: &Opts) {
     { let mut s = Session::new(&eng, &tk); let f = s.prefill(&toks[..toks.len().min(64)]); s.generate(f, 8, &mut sampler, |_| true); }
     let mut sess = Session::new(&eng, &tk);
     eng.prepare(toks.len(), toks.len());       // as `run` does: working memory allocated and mapped before the clock starts
+    eng.gpu.prof_mark("");
     let first = sess.prefill(&toks);
+    eng.gpu.prof_mark("prefill");
     sess.generate(first, n, &mut sampler, |_| true);
+    eng.gpu.prof_mark("decode");
     let s = sess.stats;
     let lcd_suffix = if lcd_tag.is_empty() { String::new() } else { format!(" [{lcd_tag}]") };
     println!("prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode{lcd_suffix} {:4} tok: {:8.1} ms  {:6.2} tok/s",

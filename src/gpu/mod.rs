@@ -432,6 +432,16 @@ impl Gpu {
         self.sh.sync();
         self.sh.pending.lock().unwrap().fault = h;
     }
+    /// `INK_GPU_PROF=1` (CUDA / ROCm): print the time per kernel since the last mark; an empty label only starts a
+    /// new interval. Does nothing without the switch.
+    pub fn prof_mark(&self, label: &str) {
+        self.sh.sync();
+        match &self.sh.drv {
+            Drv::Cuda(d) => d.prof_mark(label),
+            #[cfg(feature = "emu")]
+            _ => {}
+        }
+    }
     /// (launches, syncs, faults, launches run again after a fault) since the device was opened; zeros on the emulator
     pub fn driver_stats(&self) -> (u64, u64, u64, u64) {
         match &self.sh.drv {

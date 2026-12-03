@@ -109,6 +109,10 @@ pub struct CudaDrv {
     names: RefCell<HashMap<u64, String>>,
     /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
     debug: bool,
+    /// INK_GPU_PROF=1: wait after every launch and add up the time per kernel: handle -> (launches, seconds, threads)
+    prof: bool,
+    prof_tab: RefCell<HashMap<u64, (u64, f64, u64)>>,
+    prof_t0: Cell<Option<std::time::Instant>>,
     /// debug mode: live allocations (address -> (bytes, CPU-visible)), allocations the probe kernel has read, the
     /// description of the launch that runs now
     allocs: RefCell<std::collections::BTreeMap<u64, (usize, bool)>>,
@@ -318,6 +322,7 @@ impl CudaDrv {
     fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
+            prof: std::env::var("INK_GPU_PROF").is_ok(), prof_tab: Default::default(), prof_t0: Cell::new(None),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
             ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs,
@@ -518,6 +523,30 @@ impl CudaDrv {
         check(self.vendor, "stream synchronize (a kernel failed)", rc);
     }
 
+    /// INK_GPU_PROF=1: print the time per kernel since the last mark (an empty label only starts a new interval).
+    /// Each launch is timed from the call to the end of the kernel, so a kernel with many short launches shows the
+    /// cost of a launch (see the `avg` column), not only GPU work.
+    pub fn prof_mark(&self, label: &str) {
+        if !self.prof { return; }
+        self.stream_sync();
+        let wall = self.prof_t0.replace(Some(std::time::Instant::now())).map_or(0.0, |t| t.elapsed().as_secs_f64());
+        let tab = std::mem::take(&mut *self.prof_tab.borrow_mut());
+        if label.is_empty() { return; }
+        let names = self.names.borrow();
+        let mut rows: Vec<(&str, u64, f64, u64)> = tab.iter().map(|(f, &(n, t, th))| (names.get(f).map_or("?", |s| s.as_str()), n, t, th)).collect();
+        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+        let total: f64 = rows.iter().map(|r| r.2).sum();
+        let launches: u64 = rows.iter().map(|r| r.1).sum();
+        eprintln!("[prof] {label}: {:.1} ms in {launches} kernel launches, {:.1} ms wall ({:.1} ms outside kernels)", total * 1e3, wall * 1e3, (wall - total).max(0.0) * 1e3);
+        eprintln!("[prof] {:<34} {:>9} {:>11} {:>6} {:>10} {:>14}", "kernel", "launches", "total ms", "%", "avg us", "threads/launch");
+        let mut rest = (0u64, 0.0f64);
+        for (i, r) in rows.iter().enumerate() {
+            if i < 40 { eprintln!("[prof] {:<34} {:>9} {:>11.2} {:>6.1} {:>10.1} {:>14}", r.0, r.1, r.2 * 1e3, 100.0 * r.2 / total.max(1e-12), r.2 * 1e6 / r.1 as f64, r.3 / r.1.max(1)); }
+            else { rest.0 += r.1; rest.1 += r.2; }
+        }
+        if rest.0 > 0 { eprintln!("[prof] {:<34} {:>9} {:>11.2} {:>6.1}", format!("({} more kernels)", rows.len() - 40), rest.0, rest.1 * 1e3, 100.0 * rest.1 / total.max(1e-12)); }
+    }
+
     fn forget(&self, dev: u64) {
         if self.debug { self.allocs.borrow_mut().remove(&dev); self.probed.borrow_mut().remove(&dev); }
     }
@@ -568,6 +597,22 @@ impl CudaDrv {
 
     fn launch_raw(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
         if self.debug { self.debug_check(f, bind, grid, tg); }
+        if self.prof {
+            // the stream is idle here (the launch before this one was waited for)
+            let mut arg: u64 = bind;
+            let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
+            let t0 = std::time::Instant::now();
+            let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
+            check(self.vendor, "kernel launch", rc);
+            self.stream_sync();
+            let dt = t0.elapsed().as_secs_f64();
+            let mut tab = self.prof_tab.borrow_mut();
+            let e = tab.entry(f).or_insert((0, 0.0, 0));
+            e.0 += 1;
+            e.1 += dt;
+            e.2 += grid.0 as u64 * grid.1 as u64 * grid.2 as u64 * tg as u64;
+            return;
+        }
         let mut arg: u64 = bind;
         let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
         let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
