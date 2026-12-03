@@ -23,7 +23,8 @@
 // What one launch gets (256 bytes): the buffer table (Metal buffer indices 0..27); the position of this launch in
 // the dispatch (CUDA limits the grid to 65535 in y and z, so the host splits a larger dispatch into several launches:
 // goy / goz are the offsets of this launch, gy / gz the size of the whole dispatch); the number of the launch in the
-// host log; and the context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2..] = the records.
+// host log; and the context words: ctx[0] = fault flag, ctx[1] = count of fault records, ctx[2] = number + 1 of the
+// last launch that started with the flag clear, ctx[4..] = the records.
 struct ink_bind_t { void * buf[28]; unsigned int goy, goz, gy, gz; unsigned long long seq; unsigned int * ctx; };
 
 #if defined(INK_EMU)
@@ -82,9 +83,10 @@ namespace INK_NS {
 // host repairs the fault and replays the launches from the first one that saw it).
 #if defined(INK_EMU)
 // (the emulator samples the flag once per block, as the threads of a block start together on a GPU)
-#define INK_ENTER(b) do { if (ink_emu_cur->skip) return; } while (0)
+#define INK_ENTER(b) do { if (ink_emu_cur->skip) return; if (threadIdx.x == 0 && (b)->ctx) (b)->ctx[2] = (unsigned int) (b)->seq + 1u; } while (0)
 #else
-#define INK_ENTER(b) do { if ((b)->ctx && *(const volatile unsigned int *) (b)->ctx) return; } while (0)
+#define INK_ENTER(b) do { if ((b)->ctx) { if (*(const volatile unsigned int *) (b)->ctx) return; \
+                                         if (threadIdx.x == 0) *(volatile unsigned int *) ((b)->ctx + 2) = (unsigned int) (b)->seq + 1u; } } while (0)
 #endif
 
 typedef unsigned char uchar;
@@ -107,6 +109,10 @@ typedef unsigned long long uint64_t;
 #undef INFINITY
 #endif
 #define INFINITY ((float) (1e300 * 1e300))
+// the kernels choose their Metal 4 code paths (tensor operations) with this; the runtime layer implements them
+#ifndef __METAL_VERSION__
+#define __METAL_VERSION__ 400
+#endif
 #ifndef M_PI_F
 #define M_PI_F 3.14159265358979323846f
 #endif
@@ -235,6 +241,12 @@ template <class T> INK_FN ink_v4<T> operator~(const ink_v4<T> & a) { return ink_
 INK_VTYPES(float) INK_VTYPES(half) INK_VTYPES(int) INK_VTYPES(uint) INK_VTYPES(short) INK_VTYPES(ushort)
 INK_VTYPES(schar) INK_VTYPES(uchar) INK_VTYPES(ulong) INK_VTYPES(bool)
 #undef INK_VTYPES
+// MSL `vec<T, N>`
+template <class T, int N> struct ink_vec_sel;
+template <class T> struct ink_vec_sel<T, 2> { typedef ink_v2<T> type; };
+template <class T> struct ink_vec_sel<T, 3> { typedef ink_v3<T> type; };
+template <class T> struct ink_vec_sel<T, 4> { typedef ink_v4<T> type; };
+template <class T, int N> using vec = typename ink_vec_sel<T, N>::type;
 // the translator renames MSL `char` to `schar`; these keep the vector names in step
 typedef schar4 char4; typedef schar2 char2; typedef schar3 char3;
 typedef packed_schar4 packed_char4; typedef packed_schar2 packed_char2; typedef packed_schar3 packed_char3;
@@ -435,21 +447,23 @@ INK_FN void atomic_thread_fence(int, memory_order, ink_thread_scope) { __threadf
 //   XTAB at byte 4096:              0 = not in the pool, 1 = requested, else (offset from W) >> 8
 //   XUSE at byte 4096 + 64*128*4:   set to 1 when a kernel uses the expert (for eviction)
 // and at byte 16 the (offset >> 8) of a region that is always valid to read.
-// A kernel that needs an expert that is not in the pool records the table index in the context
-// words and sets the fault flag to its launch number + 1. The host loads the expert and runs the
-// launches again from that one (gpu/cudalike.rs).
+// and at byte 8 the address of the context words. A kernel that needs an expert that is not in the
+// pool records the table index in the context words and sets the fault flag. Every kernel notes
+// its launch number when it starts with the flag clear, so the host knows which launch faulted:
+// it loads the expert and runs the launches again from that one (gpu/cudalike.rs).
 // ------------------------------------------------------------------------------------------
 #define INK_XTAG 0x8000000000000000ull
 #define INK_XROWS 64u
 #define INK_CTX_RECORDS 4000u
-INK_FN void ink_xfault(const ink_bind_t * b, uint * tab, uint i) {
+INK_FN void ink_xfault(const uchar * W, uint * tab, uint i) {
+    uint * ctx = *(uint * const *) (W + 8);          // the image header has the address of the context words
     if (atomicCAS(tab + i, 0u, 1u) == 0u) {
-        const uint n = atomicAdd(b->ctx + 1, 1u);
-        if (n < INK_CTX_RECORDS) b->ctx[2 + n] = i; else ink_astore(tab + i, 0u);
+        const uint n = atomicAdd(ctx + 1, 1u);
+        if (n < INK_CTX_RECORDS) ctx[4 + n] = i; else ink_astore(tab + i, 0u);
     }
-    ink_astore(b->ctx, (uint) b->seq + 1u);
+    ink_astore(ctx, 1u);
 }
-INK_FN ulong ink_xw(const ink_bind_t * b, const uchar * W, ulong tbase, uint e, ulong ebytes) {
+INK_FN ulong ink_xw(const uchar * W, ulong tbase, uint e, ulong ebytes) {
     if (!(tbase & INK_XTAG)) return tbase + (ulong) e * ebytes;
     uint * tab = (uint *) (W + 4096);
     const uint i = ((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u + e;
@@ -459,22 +473,22 @@ INK_FN ulong ink_xw(const ink_bind_t * b, const uchar * W, ulong tbase, uint e, 
         if (*use == 0u) *use = 1u;
         return (ulong) v << 8;
     }
-    ink_xfault(b, tab, i);
+    ink_xfault(W, tab, i);
     return (ulong) ((const uint *) W)[4] << 8;
 }
-INK_FN bool ink_xguard(const ink_bind_t * b, const uchar * W, ulong tbase, const float * sel, uint n) {
+INK_FN bool ink_xguard(const uchar * W, ulong tbase, const float * sel, uint n) {
     if (!(tbase & INK_XTAG)) return true;
     uint * tab = (uint *) (W + 4096);
     const uint r = ((uint) (tbase >> 32) & (INK_XROWS - 1u)) * 128u;
     bool ok = true;
     for (uint k = 0; k < n; k++) {
         const uint i = r + (uint) (int) sel[k];
-        if (ink_aload(tab + i) < 2u) { ink_xfault(b, tab, i); ok = false; }
+        if (ink_aload(tab + i) < 2u) { ink_xfault(W, tab, i); ok = false; }
     }
     return ok;
 }
-#define INK_XW(W, tbase, e, ebytes) ink_xw(__b, (const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
-#define INK_XGUARD(W, tbase, sel, n) do { if (!ink_xguard(__b, (const uchar *) (W), (tbase), (sel), (uint) (n))) return; } while (0)
+#define INK_XW(W, tbase, e, ebytes) ink_xw((const uchar *) (W), (tbase), (uint) (e), (ulong) (ebytes))
+#define INK_XGUARD(W, tbase, sel, n) do { if (!ink_xguard((const uchar *) (W), (tbase), (sel), (uint) (n))) return; } while (0)
 
 // ------------------------------------------------------------------------------------------
 // 8x8 simdgroup matrices. A loaded matrix is a view of memory that stays unchanged until the

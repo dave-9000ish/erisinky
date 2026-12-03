@@ -283,6 +283,7 @@ fn t_xpool(t: &T) -> Result<String, String> {
     let gpu = t.gpu;
     let w = gpu.buffer_dev(DATA + 16 * EBYTES + 4096);
     let mut hdr = vec![0u8; 32];
+    hdr[8..16].copy_from_slice(&gpu.ctx_addr().to_le_bytes());            // where kernels report a fault
     hdr[16..20].copy_from_slice(&((DATA >> 8) as u32).to_le_bytes());     // the always-valid region
     gpu.write(&w, 0, &hdr);
     let wdev = w.dev_addr();

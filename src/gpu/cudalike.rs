@@ -98,6 +98,10 @@ pub struct CudaDrv {
     stream: *mut c_void,
     /// compiled libraries: id -> module handle
     mods: RefCell<HashMap<u64, *mut c_void>>,
+    /// kernel handle -> name (for error messages)
+    names: RefCell<HashMap<u64, String>>,
+    /// INK_GPU_DEBUG=1: wait after every launch and name a kernel that fails
+    debug: bool,
     /// staging ring in device memory: (address, size, used since the last sync)
     ring: Cell<(u64, usize, usize)>,
     /// context words (fault flag and fault records), device memory
@@ -292,7 +296,8 @@ impl CudaDrv {
 
     fn finish(vendor: Vendor, api: Api, name: String, stream: *mut c_void, libs: Vec<Lib>) -> Result<CudaDrv, String> {
         let mut d = CudaDrv {
-            vendor, api, name, stream, mods: Default::default(), ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
+            vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
+            ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs,
         };
         // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
@@ -456,7 +461,9 @@ impl CudaDrv {
         let c = CString::new(name).unwrap();
         let mut f: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { (self.api.mod_get_fn)(&mut f, m, c.as_ptr()) };
-        if rc != 0 || f.is_null() { None } else { Some(f as u64) }
+        if rc != 0 || f.is_null() { return None; }
+        self.names.borrow_mut().insert(f as u64, name.to_string());
+        Some(f as u64)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -471,7 +478,18 @@ impl CudaDrv {
         let mut arg: u64 = bind;
         let mut params: [*mut c_void; 1] = [&mut arg as *mut u64 as *mut c_void];
         let rc = unsafe { (self.api.launch)(f as *mut c_void, grid.0, grid.1, grid.2, tg, 1, 1, 0, self.stream, params.as_mut_ptr(), std::ptr::null_mut()) };
-        check(self.vendor, "kernel launch", rc);
+        if rc != 0 || self.debug {
+            // INK_GPU_DEBUG=1: wait after every launch, so a kernel that fails is named (slow)
+            let rc2 = if rc == 0 { unsafe { (self.api.stream_sync)(self.stream) } } else { 0 };
+            if rc != 0 || rc2 != 0 {
+                let name = self.names.borrow().get(&f).cloned().unwrap_or_else(|| "?".into());
+                let mut b = vec![0u8; (NBUF + 4) * 8];
+                let _ = unsafe { (self.api.d2h)(b.as_mut_ptr() as *mut c_void, bind, b.len()) };
+                let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+                panic!("kernel `{name}` failed: {} error {}{} | grid {:?}, {tg} threads per group | buffers {:x?}",
+                       if rc != 0 { "launch" } else { "run" }, if rc != 0 { rc } else { rc2 }, hint(self.vendor, if rc != 0 { rc } else { rc2 }), grid, &w[..14]);
+            }
+        }
     }
 
     /// Send the launches of one command buffer to the device queue. `blob`: their setBytes data.
@@ -570,13 +588,16 @@ impl CudaDrv {
             st.syncs += 1;
             self.stats.set(st);
             let Some(handler) = fault.as_mut() else { break };
-            let mut head = [0u8; 8];
+            // ctx[0] = fault flag, ctx[1] = record count, ctx[2] = number + 1 of the last launch that started with the
+            // flag clear (the one that faulted), ctx[4..] = records
+            let mut head = [0u8; 12];
             self.d2h(self.ctx, &mut head);
-            let flag = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-            if flag == 0 { break; }
-            let n = (u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize).min(CTX_WORDS - 2);
+            let w = |i: usize| u32::from_le_bytes([head[i * 4], head[i * 4 + 1], head[i * 4 + 2], head[i * 4 + 3]]);
+            if w(0) == 0 { break; }
+            let flag = w(2).max(1);
+            let n = (w(1) as usize).min(CTX_WORDS - 4);
             let mut rec = vec![0u8; n * 4];
-            self.d2h(self.ctx + 8, &mut rec);
+            self.d2h(self.ctx + 16, &mut rec);
             let recs: Vec<u32> = rec.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let ok = handler(self, &recs);
             if !ok { panic!("a kernel needs weights that cannot be made resident (GPU memory budget too small)"); }

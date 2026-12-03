@@ -245,6 +245,10 @@ impl MTLCommandBuffer for CmdInner {
     }
 }
 
+/// true if the command buffer ran to completion without an error (call after `waitUntilCompleted`).
+/// This backend stops the process with a message when a kernel fails, so a command buffer that returns is complete.
+pub fn cmd_completed(_cb: &CmdBuf) -> bool { true }
+
 #[allow(dead_code)]
 pub(crate) struct LaunchView<'a> { pub f: u64, pub name: &'a str, pub bind: &'a [u64; NBUF], pub rel: u32, pub grid: Option<(u32, u32, u32)>, pub ind: u64, pub tg: u32 }
 impl Launch {
@@ -257,6 +261,10 @@ impl Launch {
 
 pub struct Gpu {
     pub(crate) sh: Arc<Shared>,
+    /// rows per thread in a run of a tensor accumulator (the kernels get it as INK_ACC_WIDTH): 4, as on Apple M5
+    pub accumulator_width: usize,
+    /// the Metal 4 code paths of the kernels (tensor operations) are available: always, the runtime layer implements them
+    pub metal4: bool,
     lib: u64,
     psos: std::cell::RefCell<HashMap<String, Pso>>,
 }
@@ -297,8 +305,8 @@ impl Gpu {
 
     pub fn new(src: &str, kernels: &[&str]) -> Gpu {
         let sh = Self::open();
-        let lib = Self::load(&sh, src);
-        let g = Gpu { sh, lib, psos: Default::default() };
+        let lib = Self::load(&sh, &format!("{}{src}", crate::klibs::BACKEND_PREFIX));
+        let g = Gpu { sh, accumulator_width: 4, metal4: true, lib, psos: Default::default() };
         for k in kernels { g.pso(k); }
         g
     }
@@ -322,7 +330,7 @@ impl Gpu {
 
     /// Compile an auxiliary library on this device and return its kernels.
     pub fn compile_lib(&self, src: &str, kernels: &[&str]) -> HashMap<String, Pso> {
-        let lib = Self::load(&self.sh, src);
+        let lib = Self::load(&self.sh, &format!("{}{src}", crate::klibs::BACKEND_PREFIX));
         kernels.iter().map(|&k| (k.to_string(), self.resolve(lib, k))).collect()
     }
 
@@ -407,8 +415,18 @@ impl Gpu {
     pub fn working_set(&self) -> usize { self.device_mem().0 }
     /// CPU and GPU share one memory (Metal on Apple Silicon, and the emulator)
     pub fn unified(&self) -> bool { self.sh.drv.is_emu() }
+    /// The same question before any kernel library exists (opens the device).
+    pub fn device_unified() -> bool { Self::open().drv.is_emu() }
     /// wait for all committed work
     pub fn sync(&self) { self.sh.sync(); }
+    /// Device address of the context words (fault flag and records) that every launch gets.
+    pub fn ctx_addr(&self) -> u64 {
+        match &self.sh.drv {
+            #[cfg(feature = "emu")]
+            Drv::Emu(d) => d.ctx_addr(),
+            Drv::Cuda(d) => d.ctx_addr(),
+        }
+    }
     /// Install (or remove) the handler that repairs kernel faults. One handler per device.
     pub fn set_fault_handler(&self, h: Option<FaultHandler>) {
         self.sh.sync();

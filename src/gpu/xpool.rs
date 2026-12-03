@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 pub const XTAG: u64 = 1 << 63;
 pub const XROWS: usize = 64;
+/// table stride: slots per tensor row in XTAB / XUSE (a model has at most this many experts per layer)
 const NE: usize = 128;
 const HDR: usize = 256 << 10;
 const XTAB_OFF: usize = 4096;
@@ -46,6 +47,8 @@ pub struct XPlan {
     pub dense_end: usize,
     /// expert tensors by table row: row 2 * layer = gate/up, row 2 * layer + 1 = down
     pub xt: Vec<XTensor>,
+    /// experts per layer of this model (128, or fewer in a pruned model)
+    pub nexp: usize,
 }
 
 impl XPlan {
@@ -54,11 +57,13 @@ impl XPlan {
         assert!(experts.len() * 2 <= XROWS);
         let mut xt = Vec::new();
         let mut xnames = std::collections::HashSet::new();
+        let nexp = *g.tensor(&experts[0].0).ne.last().unwrap() as usize;
+        assert!(nexp >= 1 && nexp <= NE, "{nexp} experts per layer: at most {NE} are supported");
         for (gu, dn) in experts {
             for n in [gu, dn] {
                 let t = g.tensor(n);
-                assert_eq!(*t.ne.last().unwrap() as usize, NE, "{n}: expected {NE} experts");
-                xt.push(XTensor { foff: t.file_off, ebytes: (t.nbytes / NE as u64) as usize });
+                assert_eq!(*t.ne.last().unwrap() as usize, nexp, "{n}: expected {nexp} experts");
+                xt.push(XTensor { foff: t.file_off, ebytes: (t.nbytes / nexp as u64) as usize });
                 xnames.insert(n.clone());
             }
         }
@@ -72,7 +77,7 @@ impl XPlan {
             dense.push((t.file_off, t.nbytes, o as u64));
             off = o + t.nbytes as usize + PAD;       // kernels may read a little past the end of a row
         }
-        XPlan { dense, dense_end: al(off, 4096), xt }
+        XPlan { dense, dense_end: al(off, 4096), xt, nexp }
     }
 
     /// Offset that the kernels use for the tensor at file offset `foff`: an image offset for a dense tensor, a tagged
@@ -90,7 +95,7 @@ impl XPlan {
     pub fn unit_bytes(&self, layer: usize) -> usize { al(self.xt[2 * layer].ebytes + PAD, 256) + al(self.xt[2 * layer + 1].ebytes + PAD, 256) }
     pub fn layers(&self) -> usize { self.xt.len() / 2 }
     /// bytes of all expert units (a pool of this size never evicts)
-    pub fn all_units_bytes(&self) -> usize { (0..self.layers()).map(|l| self.unit_bytes(l) * NE).sum() }
+    pub fn all_units_bytes(&self) -> usize { (0..self.layers()).map(|l| self.unit_bytes(l) * self.nexp).sum() }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -226,7 +231,7 @@ impl XPool {
         let mut sizes: Vec<usize> = (0..plan.layers()).map(|l| plan.unit_bytes(l)).collect();
         sizes.sort_unstable();
         sizes.dedup();
-        sizes.iter().map(|u| u * NE).sum()
+        sizes.iter().map(|u| u * plan.nexp).sum()
     }
 
     /// Build the image: allocate `plan.dense_end + pool` bytes on the device, upload the dense tensors and register
@@ -244,15 +249,15 @@ impl XPool {
         let demand: Vec<f64> = (0..sizes.len()).map(|c| (0..nl).filter(|&l| layer_class[l] == c).map(|l| weights[l] * sizes[c] as f64).sum()).collect();
         let total_demand: f64 = demand.iter().sum();
         let mut n_slots: Vec<usize> = (0..sizes.len()).map(|c| {
-            let all = layer_class.iter().filter(|&&x| x == c).count() * NE;
-            (((budget as f64 * demand[c] / total_demand) as usize) / sizes[c]).clamp(NE, all)
+            let all = layer_class.iter().filter(|&&x| x == c).count() * plan.nexp;
+            (((budget as f64 * demand[c] / total_demand) as usize) / sizes[c]).clamp(plan.nexp, all)
         }).collect();
         // give what a capped class did not use to the others
         loop {
             let used: usize = (0..sizes.len()).map(|c| n_slots[c] * sizes[c]).sum();
             let mut grew = false;
             for c in 0..sizes.len() {
-                let all = layer_class.iter().filter(|&&x| x == c).count() * NE;
+                let all = layer_class.iter().filter(|&&x| x == c).count() * plan.nexp;
                 if n_slots[c] < all && used + sizes[c] <= budget { n_slots[c] += ((budget - used) / sizes[c]).min(all - n_slots[c]).max(1); grew = true; break; }
             }
             if !grew { break; }
@@ -271,6 +276,7 @@ impl XPool {
         // header
         let mut hdr = vec![0u8; HDR];
         hdr[0..4].copy_from_slice(b"INKW");
+        hdr[8..16].copy_from_slice(&gpu.ctx_addr().to_le_bytes());
         hdr[16..20].copy_from_slice(&((plan.dense_end >> 8) as u32).to_le_bytes());
         gpu.write(&img, 0, &hdr);
         // dense tensors

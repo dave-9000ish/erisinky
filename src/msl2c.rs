@@ -145,7 +145,8 @@ fn split_items(t: &[Tok]) -> Vec<(usize, usize)> {
             continue;
         }
         if t[i].pp {
-            while i < t.len() && t[i].pp { i += 1; }
+            // one directive per item: it ends with its newline (a continuation line is a different token)
+            while i < t.len() && t[i].pp { i += 1; if t[i - 1].s == "\n" { break; } }
             items.push((st, i));
             continue;
         }
@@ -643,6 +644,14 @@ mod tests {
         let src = "inline void f() { mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> mm; }\n";
         let o = translate(src).unwrap();
         assert!(o.contains("mpp::tensor_ops::matmul2d<16, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate, execution_simdgroup> mm;"), "{o}");
+    }
+
+    #[test]
+    fn define_after_another_directive_is_rewritten() {
+        let src = "#if __METAL_VERSION__ >= 400\n#define OP(mm) mpp::tensor_ops::matmul2d<mpp::tensor_ops::matmul2d_descriptor(16, 64, 32, false, true, false, \\\n    mpp::tensor_ops::matmul2d_descriptor::mode::multiply), execution_simdgroup> mm\n#endif\n";
+        let o = translate(src).unwrap();
+        assert!(o.contains("matmul2d<16, 64, 32, false, true, false,"), "{o}");
+        assert!(o.contains("#if __METAL_VERSION__ >= 400\n#define OP(mm)"), "{o}");
     }
 
     #[test]
