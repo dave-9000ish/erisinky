@@ -56,8 +56,11 @@ type FnAllocManaged = unsafe extern "C" fn(*mut u64, usize, c_uint) -> c_int;
 type FnFree = unsafe extern "C" fn(u64) -> c_int;
 type FnMemset8 = unsafe extern "C" fn(u64, u8, usize) -> c_int;
 type FnHipMemset = unsafe extern "C" fn(u64, c_int, usize) -> c_int;
-type FnH2D = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
 type FnD2H = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+type FnH2DAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+type FnHostAlloc = unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> c_int;
+type FnHostFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnCtxSync = unsafe extern "C" fn() -> c_int;
 type FnStreamCreate = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int;
 type FnStreamSync = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnLaunch = unsafe extern "C" fn(*mut c_void, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> c_int;
@@ -76,7 +79,11 @@ struct Api {
     free: FnFree,
     memset8: Option<FnMemset8>,
     hip_memset: Option<FnHipMemset>,
-    h2d: FnH2D,
+    /// copy in the order of the stream (a plain host-to-device copy is not ordered with a non-blocking stream)
+    h2d_async: FnH2DAsync,
+    host_alloc: FnHostAlloc,
+    host_free: FnHostFree,
+    ctx_sync: FnCtxSync,
     d2h: FnD2H,
     stream_sync: FnStreamSync,
     launch: FnLaunch,
@@ -110,6 +117,8 @@ pub struct CudaDrv {
     probe_out: Cell<u64>,
     /// staging ring in device memory: (address, size, used since the last sync)
     ring: Cell<(u64, usize, usize)>,
+    /// host copy of the ring: (address, page-locked). The stream copies a staged region from here to the device.
+    ring_host: Cell<(*mut u8, bool)>,
     /// context words (fault flag and fault records), device memory
     ctx: u64,
     /// launches since the last sync, in order (for a replay after a fault)
@@ -216,7 +225,10 @@ impl CudaDrv {
             free: sym!(cu, FnFree, "cuMemFree_v2"),
             memset8: Some(sym!(cu, FnMemset8, "cuMemsetD8_v2")),
             hip_memset: None,
-            h2d: sym!(cu, FnH2D, "cuMemcpyHtoD_v2"),
+            h2d_async: sym!(cu, FnH2DAsync, "cuMemcpyHtoDAsync_v2"),
+            host_alloc: sym!(cu, FnHostAlloc, "cuMemHostAlloc"),
+            host_free: sym!(cu, FnHostFree, "cuMemFreeHost"),
+            ctx_sync: sym!(cu, FnCtxSync, "cuCtxSynchronize"),
             d2h: sym!(cu, FnD2H, "cuMemcpyDtoH_v2"),
             stream_sync: sym!(cu, FnStreamSync, "cuStreamSynchronize"),
             launch: sym!(cu, FnLaunch, "cuLaunchKernel"),
@@ -270,7 +282,10 @@ impl CudaDrv {
             free: sym!(hip, FnFree, "hipFree"),
             memset8: None,
             hip_memset: Some(sym!(hip, FnHipMemset, "hipMemset")),
-            h2d: sym!(hip, FnH2D, "hipMemcpyHtoD"),
+            h2d_async: sym!(hip, FnH2DAsync, "hipMemcpyHtoDAsync"),
+            host_alloc: sym!(hip, FnHostAlloc, "hipHostMalloc"),
+            host_free: sym!(hip, FnHostFree, "hipHostFree"),
+            ctx_sync: sym!(hip, FnCtxSync, "hipDeviceSynchronize"),
             d2h: sym!(hip, FnD2H, "hipMemcpyDtoH"),
             stream_sync: sym!(hip, FnStreamSync, "hipStreamSynchronize"),
             launch: sym!(hip, FnLaunch, "hipModuleLaunchKernel"),
@@ -304,7 +319,7 @@ impl CudaDrv {
         let mut d = CudaDrv {
             vendor, api, name, stream, mods: Default::default(), names: Default::default(), debug: std::env::var("INK_GPU_DEBUG").is_ok(),
             allocs: Default::default(), probed: Default::default(), dbg_note: Default::default(), probe_out: Cell::new(0),
-            ring: Cell::new((0, 0, 0)), ctx: 0, log: Default::default(),
+            ring: Cell::new((0, 0, 0)), ring_host: Cell::new((std::ptr::null_mut(), false)), ctx: 0, log: Default::default(),
             managed: true, stats: Default::default(), _libs: libs,
         };
         // INK_NO_MANAGED=1: CPU-visible buffers are host memory with explicit copies (not implemented by this driver,
@@ -314,6 +329,7 @@ impl CudaDrv {
         d.ctx = ctx;
         let (ring, _) = d.alloc(RING_BYTES, BufKind::Device);
         d.ring.set((ring, RING_BYTES, 0));
+        d.ring_host.set(d.host_ring(RING_BYTES));
         let (total, free) = d.mem();
         eprintln!("[inkling] {} backend: {} ({:.1} GiB total, {:.1} GiB free)", if vendor == Vendor::Cuda { "CUDA" } else { "ROCm/HIP" },
                   d.name, total as f64 / (1u64 << 30) as f64, free as f64 / (1u64 << 30) as f64);
@@ -333,6 +349,18 @@ impl CudaDrv {
     fn zero(&self, dev: u64, len: usize) {
         if let Some(f) = self.api.memset8 { check(self.vendor, "memset", unsafe { f(dev, 0, len) }); }
         else if let Some(f) = self.api.hip_memset { check(self.vendor, "memset", unsafe { f(dev, 0, len) }); }
+        // The driver may return before the fill has run, and the fill is not ordered with our stream: wait for it,
+        // so that it cannot overwrite what the CPU or a kernel writes next.
+        check(self.vendor, "synchronize", unsafe { (self.api.ctx_sync)() });
+    }
+
+    /// Host memory for the copy of the staging ring: page-locked if the driver gives it (the stream then copies from
+    /// it without a wait), else ordinary memory.
+    fn host_ring(&self, len: usize) -> (*mut u8, bool) {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { (self.api.host_alloc)(&mut p, len, 0) };
+        if rc == 0 && !p.is_null() { return (p as *mut u8, true); }
+        (Box::leak(vec![0u8; len].into_boxed_slice()).as_mut_ptr(), false)
     }
 
     /// Returns (device address, host address or null). All buffers start zero-filled, as Metal buffers do.
@@ -365,9 +393,13 @@ impl CudaDrv {
         unsafe { (self.api.free)(dev); }
     }
 
+    /// Copy to the device and wait until the data is there. The copy runs in the stream: with a plain
+    /// host-to-device copy the driver may return before the data has arrived, and a kernel of a non-blocking stream
+    /// can then start first and read the old contents.
     pub fn h2d(&self, dev: u64, src: &[u8]) {
         if src.is_empty() { return; }
-        check(self.vendor, "copy to the device", unsafe { (self.api.h2d)(dev, src.as_ptr() as *const c_void, src.len()) });
+        check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(dev, src.as_ptr() as *const c_void, src.len(), self.stream) });
+        check(self.vendor, "copy to the device (wait)", unsafe { (self.api.stream_sync)(self.stream) });
     }
     pub fn d2h(&self, dev: u64, dst: &mut [u8]) {
         if dst.is_empty() { return; }
@@ -495,6 +527,7 @@ impl CudaDrv {
     fn debug_check(&self, f: u64, bind: u64, grid: (u32, u32, u32), tg: u32) {
         let name = self.names.borrow().get(&f).cloned().unwrap_or_else(|| "?".into());
         let mut b = vec![0u8; (NBUF + 4) * 8];
+        self.stream_sync();
         self.d2h(bind, &mut b);
         let w: Vec<u64> = b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
         let mut note = format!("kernel `{name}` grid {grid:?}, {tg} threads per group, launch {} | ctx {:#x}", w[NBUF + 2], w[NBUF + 3]);
@@ -570,6 +603,9 @@ impl CudaDrv {
                 unsafe { (self.api.free)(ring); }
                 size = need.next_power_of_two();
                 ring = self.alloc(size, BufKind::Device).0;
+                let (old, pinned) = self.ring_host.get();
+                if pinned { unsafe { (self.api.host_free)(old as *mut c_void); } }
+                self.ring_host.set(self.host_ring(size));
             }
         }
         let base = ring + used as u64;
@@ -591,7 +627,11 @@ impl CudaDrv {
                 nb += 1;
             } }
         }
-        self.h2d(base, unsafe { std::slice::from_raw_parts(stage.as_ptr() as *const u8, stage.len() * 8) });
+        // Stage through the host copy of the ring, with a copy that runs in the stream: the launches below then see their
+        // bind blocks, and nothing waits for kernels that still run. The region stays unchanged until the next sync.
+        let host = unsafe { self.ring_host.get().0.add(used) };
+        unsafe { std::ptr::copy_nonoverlapping(stage.as_ptr() as *const u8, host, stage.len() * 8); }
+        check(self.vendor, "copy to the device", unsafe { (self.api.h2d_async)(base, host as *const c_void, stage.len() * 8, self.stream) });
         self.ring.set((ring, size, used + need));
         let mut st = self.stats.get();
         st.staged_bytes += need as u64;

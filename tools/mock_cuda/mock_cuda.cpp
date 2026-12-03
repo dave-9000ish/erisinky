@@ -79,6 +79,10 @@ int cuMemFree_v2(uint64_t p) {
 int cuMemsetD8_v2(uint64_t p, unsigned char v, size_t n) { if (v != 0) memset((void *) p, v, n); return 0; }   // fresh mappings are zero
 int cuMemcpyHtoD_v2(uint64_t d, const void * s, size_t n) { memcpy((void *) d, s, n); return 0; }
 int cuMemcpyDtoH_v2(void * d, uint64_t s, size_t n) { memcpy(d, (const void *) s, n); return 0; }
+int cuMemcpyHtoDAsync_v2(uint64_t d, const void * s, size_t n, void *) { memcpy((void *) d, s, n); return 0; }
+int cuMemHostAlloc(void ** p, size_t n, unsigned) { *p = calloc(1, n); return *p ? 0 : 2; }
+int cuMemFreeHost(void * p) { free(p); return 0; }
+int cuCtxSynchronize() { return 0; }
 
 // The image is PTX text. Kernel names are its `.visible .entry` lines; the entry `ink_lib_<hex>` names the library.
 int cuModuleLoadData(void ** mod, const void * image) {
@@ -137,6 +141,10 @@ int hipFree(void * p) { return cuMemFree_v2((uint64_t) p); }
 int hipMemset(void * p, int v, size_t n) { if (v != 0) memset(p, v, n); return 0; }
 int hipMemcpyHtoD(void * d, const void * s, size_t n) { memcpy(d, s, n); return 0; }
 int hipMemcpyDtoH(void * d, void * s, size_t n) { memcpy(d, s, n); return 0; }
+int hipMemcpyHtoDAsync(void * d, const void * s, size_t n, void *) { memcpy(d, s, n); return 0; }
+int hipHostMalloc(void ** p, size_t n, unsigned) { return cuMemHostAlloc(p, n, 0); }
+int hipHostFree(void * p) { free(p); return 0; }
+int hipDeviceSynchronize() { return 0; }
 // The image is an ELF code object for the GPU. Its symbol names hold the entry `ink_lib_<hex>`.
 int hipModuleLoadData(void ** mod, const void * image) {
     const unsigned char * e = (const unsigned char *) image;

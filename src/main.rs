@@ -809,10 +809,13 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 /// engine's argmax at every generated position with llama.cpp's choice. `INK_PF=N` prefills the first N tokens as
 /// batches (tests the prefill kernels), the rest goes through single-token decode.
 /// Prints a hash over the bits of every logit: the same build must print the same hash on every run.
+/// `INK_REF_WRITE=path` makes a reference for another model (e.g. a compressed one): generate greedily after the
+/// prompt of the `.tokens` file instead of following it, and write prompt + generated tokens to `path`.
 fn check_tokens(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     let reference = if o.reference.is_empty() { "ref/haiku".to_string() } else { o.reference.clone() };
-    let toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
+    let ref_write = std::env::var("INK_REF_WRITE").ok();
+    let mut toks: Vec<u32> = std::fs::read_to_string(format!("{reference}.tokens")).unwrap_or_else(|e| panic!("{reference}.tokens: {e}"))
         .lines().map(|l| l.trim().parse().unwrap()).collect();
     let tk = Tokenizer::load(&eng.g);
     let n = toks.len().min(if o.n_set { o.n } else { usize::MAX });
@@ -851,6 +854,10 @@ fn check_tokens(o: &Opts) {
         if pos < start || pos + 1 >= n { continue; }
         let am = lg.iter().enumerate().fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0 as u32;
         total += 1;
+        if ref_write.is_some() {
+            toks[pos + 1] = am;
+            eng.set_tokens(pos + 1, &toks[pos + 1..pos + 2]);
+        }
         let ok = am == toks[pos + 1];
         if ok { agree += 1; }
         out.extend_from_slice(&tk.decode_bytes(am));
@@ -859,7 +866,12 @@ fn check_tokens(o: &Opts) {
         }
     }
     println!("text: {}", String::from_utf8_lossy(&out).replace('\n', "\\n"));
-    println!("argmax agreement with llama.cpp {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
+    if let Some(p) = &ref_write {
+        let text: String = toks[..n].iter().map(|t| format!("{t}\n")).collect();
+        std::fs::write(p, text).unwrap_or_else(|e| panic!("{p}: {e}"));
+        println!("wrote {n} tokens to {p} ({total} generated)");
+    }
+    println!("argmax agreement with the reference {agree}/{total} ({} tokens, prefill {pf}) in {:.1?}", n, t0.elapsed());
     println!("logit bits hash {bits_hash:016x}");
     let xr = eng.xpool_report();
     if !xr.is_empty() { println!("{}", xr.trim_start_matches(" | ")); }
